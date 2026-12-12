@@ -1,6 +1,6 @@
 # Binary file formats
 
-M1.1 implements the primitives below. The repository has no database files yet. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
+M1.1 implements the coding and checksum primitives below. M1.2 implements the internal-key format. The repository has no database files yet. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
 
 ## Implemented primitives
 
@@ -15,6 +15,20 @@ Varint32 has at most five bytes. The fifth payload is at most `0x0F`. Varint64 h
 
 CRC32C uses the Castagnoli polynomial `0x1EDC6F41` (reflected `0x82F63B78`). Initialize the register to all ones with reflected input and XOR the state with all ones on return. An empty input has checksum zero. Incremental extension accepts an already finalized checksum. The planned stored checksum mask rotates the finalized value right by 15 and adds `0xA282EAD8` modulo 2³². Unmask subtracts that constant and rotates left by 15. Record readers will decode the stored checksum as fixed little-endian before comparing.
 
+## Internal keys
+
+An encoded key consists of zero to 65,536 user-key bytes followed by exactly eight little-endian bytes. The enclosing record carries the key length. In the trailer, byte zero is the type (0 for deletion, 1 for value), and bytes one through seven hold the sequence number, least significant byte first. Equivalently, encode `(sequence << 8) | type` using Fixed64.
+
+| User key | Sequence | Type | Complete encoding |
+| --- | --- | --- | --- |
+| Empty | 1 | Deletion | `00 01 00 00 00 00 00 00` |
+| `61 00 80` | `0x01020304050607` | Value | `61 00 80 01 07 06 05 04 03 02 01` |
+| Empty | `0xFFFFFFFFFFFFFF` | Deletion | `00 FF FF FF FF FF FF FF` |
+
+Stored sequences are 1 through `0xFFFFFFFFFFFFFF`. Reject buffers shorter than eight bytes, user keys above 64 KiB, unknown types, and stored sequence zero. Checked parsing preserves its output on error. Valid keys compare by ascending unsigned user bytes, then descending unsigned decoded trailer. Fixed64 little-endian bytes alone do not sort in numeric order.
+
+A seek boundary uses type 1 and allows sequence zero. The boundary at zero sorts after all stored versions of the same user. Valid stored entries always have a nonzero sequence. A nonzero seek boundary is byte-compatible with a stored value key and is distinguished by how it is used.
+
 ## Planned M1 directory and WAL
 
 M1 uses `LOCK` and `000001.log` until M2 adds CURRENT/MANIFEST. Each 32 KiB physical block contains fragments with a seven-byte header. Header offsets are 0–3 for masked CRC32C of type byte plus payload, 4–5 for the little-endian payload length, and 6 for type. The planned type values are 1 (FULL), 2 (FIRST), 3 (MIDDLE), and 4 (LAST). Fill any block remainder smaller than seven bytes with zeros. With exactly seven bytes left and a new nonempty record, emit a zero-payload FIRST to occupy the rest of the block and continue at the next block. Other zero-length physical fragments are invalid for this batch format. A fragment length cannot exceed the bytes available in its physical block.
@@ -27,7 +41,7 @@ Recovery tracks the end of the last validated logical record, including all its 
 
 | Format | Phase | Details still to document with code |
 | --- | --- | --- |
-| Internal keys and memtable entries | M1.2 and later M1 | Byte examples, comparator tie-breaks, and checked length bounds |
+| MemTable entries | M1.3 | Record layout and validated entry lengths |
 | SSTable | M2 | Blocks, restart arrays, handles, trailers, footer, and validation |
 | MANIFEST and CURRENT | M2 | VersionEdit fields, legacy WAL migration, and publication ordering |
 | Bloom filter block | M3 | Hash and probe derivation, filter serialization, and disabled-filter encoding |

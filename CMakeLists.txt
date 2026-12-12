@@ -18,6 +18,8 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 add_library(lsmkv STATIC
+  src/db/internal_key.cc
+  src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc
   src/util/status.cc

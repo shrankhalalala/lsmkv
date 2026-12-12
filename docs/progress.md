@@ -236,11 +236,106 @@ git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
 
 The post-fix Debug build on emulated Ubuntu 24.04 x86-64 (GCC 13.3.0) also passed all 28 tests, with zero failures or skips. The focused SSE4.2 test executed and matched software. Inside the disposable Docker container, the configure command was `cmake --preset debug -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src`, using the pinned source already fetched on the host through the read-only mount. The build and CTest commands were the Debug invocations above.
 
-## M1.2 · Proposed next phase
+## M1.2 · Arena, internal keys, and sequence reservation
+
+Started from a clean `milestone/m1` worktree at corrected checkpoint `6857703`. The `m0` tag resolved to `935d85a` and is an ancestor of the starting commit. Checked the existing M0 and M1.0/M1.1 files, approved contracts, and lvalue-only `Status::message()` before editing. The earlier hashes recorded above describe the pre-attribution-correction history.
+
+- Arena implements 4 KiB shared blocks, dedicated blocks for requests above 1024 bytes, checked accounting, aligned raw storage, and stable addresses.
+- Internal keys implement the fixed little-endian trailer, checked stored-entry parsing, borrowed and owning APIs, and an allocation-free comparator. Synthetic lookup boundaries permit sequence zero. The sorted-collection tests demonstrate visibility, tombstones, and next-user-key rejection.
+- Sequence reservation computes checked ranges without publishing a commit or owning mutable sequence state.
+- CMake adds two private library sources and two unit-test sources to the existing targets. See [implementation decisions](design.md#m12-implementation-decisions), [binary formats](file_formats.md#internal-keys), and the [learning guide](m1-arena-internal-keys-guide.md).
+
+### Test results
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | Result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| macOS ARM64, native M2 | Debug | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | Release | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | ASan/UBSan | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | TSan | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Debug | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Release | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | ASan/UBSan | Clang 18.1.3 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | TSan | Clang 18.1.3 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 x86-64, emulated Docker | Debug | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+
+The required sanitizer runs reported no ASan, UBSan, or TSan findings. Both Linux environments used CMake 3.28.3 and Ninja 1.11.1. ARM64 CTest elapsed times for Debug, Release, ASan/UBSan, and TSan were 0.04, 0.06, 0.26, and 0.22 seconds. Emulated x86-64 Debug took 0.90 seconds. The focused CRC run exercised ARM64 instructions and emulated SSE4.2, with software parity in both environments.
+
+### Commands and other checks
+
+Native macOS used Apple Clang 21.0.0, CMake 4.3.3, and Ninja 1.13.2. Focused Debug runs passed 8 arena cases and then 10 internal-key and sequence cases. All 46 cases passed in each full macOS run. The measured CTest elapsed times for Debug, Release, ASan/UBSan, and TSan were 0.63, 0.44, 1.28, and 1.87 seconds.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:/opt/homebrew/bin:$PATH"
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^ArenaTest\.'
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^(InternalKey|SequenceReservation)Test\.'
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m12-ctest.log" 2>&1 || { cat "build/$preset/m12-ctest.log"; exit 1; }
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror src/{db/internal_key,util/arena}.{h,cc} tests/unit/{arena,internal_key}_test.cc
+/private/tmp/lsmkv-m0-deps/bin/actionlint .github/workflows/ci.yml
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/util/arena.cc -o build/debug/m12-arena.plist
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/db/internal_key.cc -o build/debug/m12-internal-key.plist
+ninja -C build/asan-ubsan -t commands lsmkv_unit_tests
+ninja -C build/tsan -t commands lsmkv_unit_tests
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code 6857703 -- include/lsmkv/status.h .github/workflows/ci.yml CMakePresets.json
+```
+
+Formatting and workflow lint passed. Clang's static analyzer reported zero diagnostics for both new implementation files. The Ninja command lists confirmed the sanitizer flags on both new implementations, both new tests, and the test link. Documentation paths resolved. The original specification and the M1.1 Status header matched their Git checkpoints.
+
+Linux used the previous Ubuntu 24.04 Docker approach with explicit image platforms, a read-only repository mount, two CPUs, and 2 GiB memory per container. The daemon socket was initially absent. Starting Docker Desktop restored access. An initial readiness wait expired while apt was downloading packages, so the first build attempts ended with CMake and Ninja absent. The successful retries began only after installation completed. The containers reused the pinned Google dependency sources through the mount.
+
+```sh
+docker desktop start --detach
+docker run -d --name lsmkv-m12-arm64 --platform linux/arm64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker run -d --name lsmkv-m12-amd64 --platform linux/amd64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m12-arm64 bash -ec 'uname -sm; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ clang-18 libclang-rt-18-dev > /tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m12-amd64 bash -ec 'uname -sm; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ > /tmp/lsmkv-apt.log 2>&1'
+```
+
+After each toolchain was installed, the container ran the commands below, with `presets="debug release asan-ubsan tsan"` for ARM64 and `presets="debug"` for the emulated x86-64 run.
+
+```bash
+uname -sm
+cmake --version | head -1
+ninja --version
+g++ --version | head -1
+# On ARM64:
+# clang++-18 --version | head -1
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in $presets; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m12-ctest.log" 2>&1 || { cat "build/$preset/m12-ctest.log"; exit 1; }
+done
+ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+```
+
+On Ubuntu ARM64, `ninja -C build/asan-ubsan -t commands lsmkv_unit_tests` and `ninja -C build/tsan -t commands lsmkv_unit_tests` also confirmed instrumentation for both new library objects, both new test objects, and the test link.
+
+### Review and limitations
+
+The review checked array ownership, allocation and accounting bounds, alignment and typed construction, view lifetimes, codec bounds and failure atomicity, and comparator laws. No implementation test failures were observed. Oversized and overflowing requests exercise deterministic arena failure paths. No live heap exhaustion or vector-allocator failure was injected. The implementation holds a fresh array under local RAII ownership until bookkeeping commits. Native x86-64 and x86-64 sanitizer runs remain unverified. Hardware without a CRC instruction set, extended alignment, and database-level publication and recovery are outside the verified cases. GitHub-hosted CI has yet to run against these changes. No benchmark workload ran. M1.2 introduced no new deviations from the original specification or the approved M1.0 decisions.
+
+## M1.3 · Proposed next phase
 
 Awaiting authorization.
 
-1. Implement an arena with 4 KiB blocks, dedicated allocations for large requests, checked size/alignment arithmetic, and bulk lifetime management. Test alignment, rollover, large allocations, and exhaustion without linking any MemTable logic.
-2. Implement the internal-key trailer using Fixed64 and checked sequence/type handling. Reject short trailers, invalid types, and reserved or overflowing persisted sequences. Test explicit serialized byte vectors.
-3. Implement bytewise user-key ordering followed by descending sequence and type. Test high-bit keys, prefix relationships, tombstones, comparator laws, malformed-key boundaries, and synthetic seek behavior at an exact sequence.
-4. Implement and test range validation using checked subtraction, including zero count, the first and maximum legal sequence, exact exhaustion, and batches that cross the upper bound. Keep batch serialization, WAL, and DB integration for subsequent phases.
+1. Choose a skip-list node layout and specify construction of every atomic pointer. Test maximum height 12 and reproducible randomized heights with branching factor four.
+2. Allocate aligned nodes from the arena, construct them with placement new, and add comparator-based search and serialized insertion.
+3. Define release publication of initialized links, acquire traversal, and the reader lifetime guarantee. Add single-writer, multiple-reader tests and run TSan.
+4. Define the MemTable record format, encode bounded key/value lengths, and validate stored keys before comparing them.
+5. Add versioned lookup using the committed sequence and the internal-key boundary. Check same-user matching and tombstone semantics, and test those outcomes against a reference model during concurrent reads.

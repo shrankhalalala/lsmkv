@@ -1,6 +1,6 @@
 # lsmkv
 
-lsmkv is a C++17 project to build an embedded, persistent, ordered LSM-tree key-value storage engine. M1.0 documents the engine contracts, and M1.1 provides Slice, Status, bounded binary encoding, and CRC32C. The DB and WAL are planned for later M1 phases.
+lsmkv is a C++17 project to build an embedded, persistent, ordered LSM-tree key-value storage engine. M1.0 documents the engine contracts, and M1.1 provides Slice, Status, bounded binary encoding, and CRC32C. M1.2 adds a block arena, versioned internal keys, and checked sequence reservation. The DB and WAL are planned for later M1 phases.
 
 ## Build and test
 
@@ -32,3 +32,4 @@ Use the same three commands with the desired preset. Each preset has a separate 
 - [Benchmark methodology and results](docs/benchmarks.md)
 - [Development progress](docs/progress.md)
 - [M1.1 technical learning guide](docs/m1-foundations-guide.md)
+- [M1.2 arena and internal keys learning guide](docs/m1-arena-internal-keys-guide.md)
