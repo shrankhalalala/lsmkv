@@ -17,11 +17,22 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
-# The public include target is header-only until the first engine sources land.
-add_library(lsmkv INTERFACE)
+add_library(lsmkv STATIC
+  src/util/coding.cc
+  src/util/crc32c.cc
+  src/util/status.cc
+)
+set_target_properties(lsmkv PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
 add_library(lsmkv::lsmkv ALIAS lsmkv)
-target_compile_features(lsmkv INTERFACE cxx_std_17)
-target_include_directories(lsmkv INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_features(lsmkv PUBLIC cxx_std_17)
+target_include_directories(lsmkv
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
 
 # Link privately from project-owned compiled targets to keep these flags local.
 add_library(lsmkv_build_options INTERFACE)
@@ -53,6 +64,8 @@ if(lsmkv_sanitizers)
   )
   target_link_options(lsmkv_build_options INTERFACE "${lsmkv_sanitize_flag}")
 endif()
+
+target_link_libraries(lsmkv PRIVATE lsmkv_build_options)
 
 if(BUILD_TESTING)
   set(BUILD_GMOCK OFF)

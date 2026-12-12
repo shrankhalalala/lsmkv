@@ -1,6 +1,6 @@
 # Architecture
 
-This diagram shows the target design from [the specification](../PROJECT_A_LSM_KV_SPEC.md). M0 contains a build target and a smoke test. The first storage milestone adds an in-memory read path and WAL recovery.
+This diagram shows the target design from [the specification](../PROJECT_A_LSM_KV_SPEC.md). M1.1 provides the byte view, error type, coding routines, and CRC32C in the static library. The remaining M1 work will add the in-memory read path and WAL recovery.
 
 ```mermaid
 flowchart TD
@@ -20,6 +20,6 @@ flowchart TD
     V -->|Live file sets| D
 ```
 
-The target read path resolves the newest version visible at the read sequence. Flush keeps all versions. Compaction will use the oldest live snapshot and level overlap checks to decide which versions and tombstones to drop. WAL acknowledgement, file installation, and recovery ordering need explicit invariants before their respective milestones.
+The target read path resolves the newest version visible at the read sequence. Flush keeps all versions. Compaction will use the oldest live snapshot and level overlap checks to decide which versions and tombstones to drop. The future M1 writer will finish the WAL append and any required sync before adding all MemTable entries and publishing one committed sequence. Readers capture that sequence with acquire semantics and keep the underlying memory pinned. A failed append or sync closes the write path until recovery.
 
-See [design decisions](design.md) for open decisions about persistence, visibility, and platform behavior.
+M1 will hold an exclusive database-directory lock and replay a single WAL before serving reads. Flush, MANIFEST, and snapshot support arrive in later phases. See the [design decisions](design.md) for recovery and durability contracts.

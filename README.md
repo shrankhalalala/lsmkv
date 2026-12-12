@@ -1,6 +1,6 @@
 # lsmkv
 
-lsmkv is a C++17 project to build an embedded, persistent, ordered LSM-tree key-value storage engine. Milestone 0 establishes the build, test, and CI infrastructure. The repository currently contains one GoogleTest smoke test.
+lsmkv is a C++17 project to build an embedded, persistent, ordered LSM-tree key-value storage engine. M1.0 documents the engine contracts, and M1.1 provides Slice, Status, bounded binary encoding, and CRC32C. The DB and WAL are planned for later M1 phases.
 
 ## Build and test
 
@@ -21,7 +21,7 @@ The first configure for each preset downloads the enabled Google dependencies an
 | `asan-ubsan` | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
 | `tsan` | Debug with ThreadSanitizer |
 
-Use the same three commands with the desired preset. Each preset has a separate directory under `build/`, and the build presets default to two parallel jobs. For custom configurations, set `CMAKE_BUILD_TYPE`, `BUILD_TESTING`, `LSMKV_BUILD_BENCHMARKS`, and the individual `LSMKV_ENABLE_ASAN`, `LSMKV_ENABLE_UBSAN`, and `LSMKV_ENABLE_TSAN` options as needed. ASan and TSan require separate builds. Google Benchmark builds as a library in M0. Workloads and the benchmark runner come in later milestones.
+Use the same three commands with the desired preset. Each preset has a separate directory under `build/`, and the build presets default to two parallel jobs. For custom configurations, set `CMAKE_BUILD_TYPE`, `BUILD_TESTING`, `LSMKV_BUILD_BENCHMARKS`, and the individual `LSMKV_ENABLE_ASAN`, `LSMKV_ENABLE_UBSAN`, and `LSMKV_ENABLE_TSAN` options as needed. ASan and TSan require separate builds. The Release preset builds Google Benchmark as a library. Workloads and the benchmark runner come in later milestones.
 
 ## Documentation
 
@@ -31,3 +31,4 @@ Use the same three commands with the desired preset. Each preset has a separate 
 - [Binary file formats](docs/file_formats.md)
 - [Benchmark methodology and results](docs/benchmarks.md)
 - [Development progress](docs/progress.md)
+- [M1.1 technical learning guide](docs/m1-foundations-guide.md)
