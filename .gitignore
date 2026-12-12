@@ -1,0 +1,10 @@
+/build/
+/cmake-build-*/
+CMakeUserPresets.json
+/compile_commands.json
+/.cache/
+*.profraw
+*.profdata
+*.gcno
+*.gcda
+.DS_Store
