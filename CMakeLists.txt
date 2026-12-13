@@ -3,6 +3,7 @@ project(lsmkv LANGUAGES CXX)
 
 include(CTest)
 include(FetchContent)
+find_package(Threads REQUIRED)
 
 option(LSMKV_BUILD_BENCHMARKS "Build Google Benchmark support" OFF)
 option(LSMKV_ENABLE_ASAN "Enable AddressSanitizer" OFF)
@@ -18,6 +19,7 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 add_library(lsmkv STATIC
+  src/db/db_impl.cc
   src/db/internal_key.cc
   src/db/write_batch.cc
   src/memtable/memtable.cc
@@ -74,7 +76,7 @@ if(lsmkv_sanitizers)
   target_link_options(lsmkv_build_options INTERFACE "${lsmkv_sanitize_flag}")
 endif()
 
-target_link_libraries(lsmkv PRIVATE lsmkv_build_options)
+target_link_libraries(lsmkv PRIVATE lsmkv_build_options Threads::Threads)
 
 if(BUILD_TESTING)
   set(BUILD_GMOCK OFF)

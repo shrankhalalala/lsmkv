@@ -235,18 +235,20 @@ class MemEnv final : public Env {
     return Status::OK();
   }
 
-  Status LockFile(const std::string& path,
-                  std::unique_ptr<FileLock>& output) override {
+  Status LockFile(const std::string& path, std::unique_ptr<FileLock>& output,
+                  bool* created) override {
     if (!ValidPath(path)) return Status::InvalidArgument();
-    const auto name = Normalize(path);
     std::unique_ptr<FileLock> lock;
+    bool made_inode = false;
     try {
+      const auto name = Normalize(path);
       {
         const std::lock_guard<std::mutex> guard(mutex_);
         if (!directories_.count(Parent(name))) return Status::NotFound();
         if (directories_.count(name)) return Status::InvalidArgument();
         auto found = files_.find(name);
-        if (found == files_.end()) {
+        made_inode = found == files_.end();
+        if (made_inode) {
           found = files_.emplace(name, std::make_shared<MemoryFile>()).first;
         }
         const auto& file = found->second;
@@ -256,6 +258,7 @@ class MemEnv final : public Env {
         file->locked = true;
       }
       output = std::move(lock);
+      if (created) *created = made_inode;
       return Status::OK();
     } catch (const std::bad_alloc&) {
       return Status::ResourceExhausted();

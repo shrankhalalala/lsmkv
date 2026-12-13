@@ -293,14 +293,17 @@ class PosixEnv final : public Env {
     return Status::OK();
   }
 
-  Status LockFile(const std::string& path,
-                  std::unique_ptr<FileLock>& output) override {
+  Status LockFile(const std::string& path, std::unique_ptr<FileLock>& output,
+                  bool* created) override {
     if (!ValidPath(path)) return Status::InvalidArgument();
-    Fd fd(RetryOnEintr([&] {
-      return ::open(path.c_str(),
-                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                    0600);
-    }));
+    constexpr int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    const auto open = [&](int mode) {
+      return RetryOnEintr([&] { return ::open(path.c_str(), mode, 0600); });
+    };
+    int raw = open(flags | O_CREAT | O_EXCL);
+    const bool made_inode = raw >= 0;
+    if (raw < 0 && errno == EEXIST) raw = open(flags);
+    Fd fd(raw);
     if (fd.get() < 0) return posix::PathError("open lock file", errno);
     auto status = CheckRegular(fd.get());
     if (!status.ok()) return status;
@@ -313,6 +316,7 @@ class PosixEnv final : public Env {
     } catch (const std::bad_alloc&) {
       return Status::ResourceExhausted();
     }
+    if (created) *created = made_inode;
     return Status::OK();
   }
 };

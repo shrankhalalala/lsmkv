@@ -126,6 +126,30 @@ The M1 single log holds contiguous batches beginning at sequence one. `InspectLo
 
 Exclusive ownership must surround inspection, truncation, and subsequent append. An extent comparison can detect size changes but cannot detect all same-size writes by an actor ignoring the lock. Earlier inspection results never authorize repair. Future DB publication must prevalidate and preallocate every MemTable record and skip-list node before WAL I/O. Any uncertain WAL failure prevents further writes until successful reopen. After the required WAL append and sync, link prepared nodes without allocation or fallible validation, then release-publish the committed sequence for acquire-loading readers.
 
+## M1.5 implementation decisions
+
+### 17. Ownership and durable initialization
+
+`DB::Open` constructs a candidate privately and replaces the caller's output only on success. With creation enabled it creates a missing directory or initializes an empty one. The verified M1 layout has exactly `LOCK` and `000001.log`. With creation disabled an empty or missing directory returns `NotFound`. An existing database with `error_if_exists` returns `InvalidArgument` after acquiring the lock. An active owner yields the lock error first. A pre-existing LOCK-only directory or one without LOCK beside its log returns `Corruption`. Extra names are rejected. CURRENT and MANIFEST names return `NotSupported`.
+
+The preliminary check limits side effects. Open rechecks contents while holding LOCK and uses `LockFile`'s creation flag to distinguish this open's inode from another creator's incomplete initialization. POSIX obtains the flag with exclusive creation, while MemEnv determines it under the namespace mutex. Both acquire locks without removing the inode. A creator that loses a race can leave LOCK-only state. Such a state requires inspection outside ordinary Open. Cooperating local filesystem clients must leave the directory and lock inode in place. Replacing the directory, changing path aliases during Open, or working on a network filesystem is outside this contract.
+
+New initialization creates the WAL exclusively, syncs it, then syncs the database directory and its parent. Existing Open also syncs the two directories before replay and syncs the file through recovery. This re-establishes namespace durability after a failed initialization left both names. It requires directory and parent sync support on every successful Open. When either synchronization fails, Open leaves the names intact and returns an error. The Linux and strict macOS implementations remain unchanged.
+
+### 18. Prepared memory and publication
+
+`PrepareBatch` reserves a bounded vector of node pointers. Under the writer mutex it validates each internal key against the table, copies its record into the arena, and constructs its node, height, and atomic links. Each decoded operation has a distinct sequence, which makes duplicates within the same batch impossible even for repeated user keys. The staged nodes and record bytes belong to the destination MemTable. Only the pointer vector belongs to the move-only preparation object. Failed staging can retain unreachable arena bytes until teardown. Replaying into a failed private candidate frees the whole arena.
+
+`PublishPreparedBatch` consumes that preparation while the mutex still excludes other writers. The link routine searches again for each current position, including nodes linked earlier in this batch. It performs comparator reads, fixed-size stack storage, atomic pointer loads and stores, and scalar operations. It uses no allocation, status diagnostics, or filesystem calls. The assertion on a duplicate checks the preparation invariant in Debug. Clearing a vector of pointers does not allocate. A release store of the batch's last sequence marks logical commitment. Private tests can pause after each node, using noexcept observer functions that production Open leaves unset.
+
+### 19. Public operations and failure boundaries
+
+`Put` and `Delete` use the same Write path. A Delete of a missing key still records a tombstone. `Get` validates bounds, acquire-loads one watermark, and copies the visible value into caller-owned storage. It preserves output on any other result. Tombstones remain a distinct internal lookup result. Distinct public calls can capture different watermarks. Explicit snapshots and per-Get checksum requests return `NotSupported`. Cache hints and future table-tuning options are accepted for compatibility and have no M1 behavior.
+
+Open, Write, and Get convert ordinary allocation and string-size failures to `ResourceExhausted`. Open and Write translate system errors at their boundaries. A custom Env is expected to report operational errors through Status. Public callers coordinate destruction and keep a custom Env and borrowed inputs alive for their required lifetimes. Destruction performs best-effort descriptor cleanup with no reported close status. Explicit durable writes receive their result before acknowledgement.
+
+The write-disabled latch is set before I/O and is cleared only after linking and committing. A failed append or required sync preserves the old sequence, keeps prior committed values readable, and disables even empty writes until successful reopen. An empty healthy batch consumes no sequence, appends no record, and does not sync. With sync disabled a completed write can remain in the OS page cache. Recovery can replay a complete batch from a Write that returned an I/O error. A failed private replay, including allocation failure on a later batch, leaves the WAL untruncated. Failures after truncation can leave a shorter file and withhold the DB handle until the next successful validation and sync.
+
 ## Resolve before later milestones
 
 | Area | Issue or missing invariant |

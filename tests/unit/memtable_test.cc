@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "concurrent_readers.h"
+#include "db/write_batch_internal.h"
 #include "util/coding.h"
 
 namespace lsmkv {
@@ -28,6 +29,47 @@ void ExpectLookup(const MemTable& table, Slice key, SequenceNumber sequence,
   ASSERT_TRUE(status.ok()) << status.ToString();
   EXPECT_EQ(result.kind, expected);
   EXPECT_EQ(result.value, expected_value);
+}
+
+TEST(MemTableTest, PreparedNodesOwnBytesAndPublishAtSequenceCeiling) {
+  MemTable table;
+  MemTable::PreparedBatch staged;
+  WriteBatch batch;
+  batch.Put(Slice("key"), Slice("first"));
+  batch.Delete(Slice("key"));
+  batch.Put(Slice("key"), Slice("last"));
+  {
+    std::string encoded;
+    ASSERT_TRUE(
+        WriteBatchAccess::Encode(batch, kMaxSequenceNumber - 2, encoded).ok());
+    DecodedBatch decoded;
+    ASSERT_TRUE(DecodeWriteBatch(Slice(encoded), decoded).ok());
+    ASSERT_TRUE(table.PrepareBatch(decoded, staged).ok());
+  }
+  ExpectLookup(table, Slice("key"), kMaxSequenceNumber, LookupKind::kMissing);
+  const auto reserved = table.MemoryUsage();
+  table.PublishPreparedBatch(staged);
+  EXPECT_EQ(table.MemoryUsage(), reserved);
+  ExpectLookup(table, Slice("key"), kMaxSequenceNumber - 2, LookupKind::kValue,
+               Slice("first"));
+  ExpectLookup(table, Slice("key"), kMaxSequenceNumber - 1,
+               LookupKind::kTombstone);
+  ExpectLookup(table, Slice("key"), kMaxSequenceNumber, LookupKind::kValue,
+               Slice("last"));
+
+  batch.Clear();
+  batch.Put(Slice("key"), Slice("duplicate"));
+  std::string encoded;
+  ASSERT_TRUE(
+      WriteBatchAccess::Encode(batch, kMaxSequenceNumber, encoded).ok());
+  DecodedBatch decoded;
+  ASSERT_TRUE(DecodeWriteBatch(Slice(encoded), decoded).ok());
+  EXPECT_TRUE(table.PrepareBatch(decoded, staged).IsInvalidArgument());
+  SequenceRange range{5, 6};
+  EXPECT_TRUE(ReserveSequenceRange(decoded.last_sequence(), 1, range)
+                  .IsResourceExhausted());
+  EXPECT_EQ(range.first, 5U);
+  EXPECT_EQ(range.last, 6U);
 }
 
 TEST(MemTableTest, EmptyAndSingleValue) {

@@ -4,12 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "db/internal_key.h"
 #include "memtable/skiplist.h"
 #include "util/arena.h"
 
 namespace lsmkv {
+
+class DecodedBatch;
 
 inline constexpr std::uint32_t kMaxMemTableValueSize = 64U * 1024 * 1024;
 
@@ -32,11 +35,36 @@ struct LookupResult {
   Slice value;
 };
 
-// Serialize Add and MemoryUsage externally. Get may run concurrently with
-// Add. The caller supplies the read sequence and pins the table until all
-// readers and returned views are finished.
+// Serialize mutation and MemoryUsage externally. Get may run concurrently
+// with the single writer. The caller supplies the read sequence and pins the
+// table until all readers and returned views are finished.
 class MemTable {
  public:
+  enum class PrepareStage { kBookkeeping, kRecord, kNode };
+  using FailPreparation = bool (*)(void*, PrepareStage, std::size_t) noexcept;
+  using LinkedObserver = void (*)(void*, std::size_t) noexcept;
+  class PreparedBatch {
+   public:
+    PreparedBatch() = default;
+    PreparedBatch(PreparedBatch&&) noexcept = default;
+    PreparedBatch& operator=(PreparedBatch&&) noexcept = default;
+
+   private:
+    friend class MemTable;
+    const MemTable* owner_ = nullptr;
+    std::vector<SkipList<InternalKeyComparator>::Node*> nodes_;
+  };
+
+  // Keep this table alive and serialize writers from prepare through publish.
+  // The staged nodes borrow exclusively from this table's arena.
+  [[nodiscard]] Status PrepareBatch(const DecodedBatch& batch,
+                                    PreparedBatch& output,
+                                    FailPreparation fail = nullptr,
+                                    void* context = nullptr);
+  void PublishPreparedBatch(PreparedBatch& batch,
+                            LinkedObserver observe = nullptr,
+                            void* context = nullptr) noexcept;
+
   explicit MemTable(std::uint32_t seed = SkipListHeightGenerator::kDefaultSeed)
       : entries_(arena_, InternalKeyComparator{}, seed) {}
 
@@ -52,6 +80,11 @@ class MemTable {
   std::size_t MemoryUsage() const noexcept { return arena_.MemoryUsage(); }
 
  private:
+  using Node = SkipList<InternalKeyComparator>::Node;
+  Status PrepareNode(SequenceNumber sequence, ValueType type, Slice user_key,
+                     Slice value, Node*& output, FailPreparation fail,
+                     void* context, std::size_t index);
+
   Arena arena_;
   SkipList<InternalKeyComparator> entries_;
 };

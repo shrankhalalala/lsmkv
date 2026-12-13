@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -54,9 +55,10 @@ class SkipList {
 
    private:
     friend class SkipList;
+    std::size_t height_;
 
-    explicit Node(Slice key, Slice record) noexcept
-        : key_(key), record_(record) {
+    explicit Node(Slice key, Slice record, std::size_t height = 1) noexcept
+        : height_(height), key_(key), record_(record) {
       for (auto& link : next_) {
         std::atomic_init(&link, static_cast<Node*>(nullptr));
       }
@@ -84,30 +86,9 @@ class SkipList {
   // Borrows immutable key and record bytes. Rejects duplicates. Allocation
   // failure propagates without publishing a node.
   [[nodiscard]] bool Insert(Slice key, Slice record = {}) {
-    Predecessors predecessors{};
-    const auto position = Find(key, &predecessors);
-    if (position.next && comparator_.Compare(position.next->key_, key) == 0) {
-      return false;
-    }
-
-    const auto height = heights_.Next();
-    const auto old_height = ActiveHeight();
-    for (std::size_t level = old_height; level < height; ++level) {
-      predecessors[level] = &head_;
-    }
-    auto* node = ::new (arena_.AllocateAligned(sizeof(Node))) Node(key, record);
-    for (std::size_t level = 0; level < height; ++level) {
-      node->next_[level].store(predecessors[level]->NextAt(level),
-                               std::memory_order_relaxed);
-    }
-    // Publish bottom first. Level zero is the insertion linearization point.
-    for (std::size_t level = 0; level < height; ++level) {
-      predecessors[level]->next_[level].store(node, std::memory_order_release);
-    }
-    // Height is a starting-level hint. All head links exist from construction.
-    if (height > old_height) {
-      height_.store(height, std::memory_order_relaxed);
-    }
+    if (Contains(key)) return false;
+    auto* node = PrepareNode(key, record);
+    LinkPrepared(node);
     return true;
   }
 
@@ -143,6 +124,37 @@ class SkipList {
   }
 
  private:
+  friend class MemTable;
+
+  Node* PrepareNode(Slice key, Slice record) {
+    return ::new (arena_.AllocateAligned(sizeof(Node)))
+        Node(key, record, heights_.Next());
+  }
+
+  // The serialized writer has already checked that key is unique.
+  void LinkPrepared(Node* node) noexcept {
+    Predecessors predecessors{};
+    const auto position = Find(node->key_, &predecessors);
+    assert(!position.next ||
+           comparator_.Compare(position.next->key_, node->key_) != 0);
+    (void)position;
+    const auto old_height = ActiveHeight();
+    for (std::size_t level = old_height; level < node->height_; ++level) {
+      predecessors[level] = &head_;
+    }
+    for (std::size_t level = 0; level < node->height_; ++level) {
+      node->next_[level].store(predecessors[level]->NextAt(level),
+                               std::memory_order_relaxed);
+    }
+    // Publish bottom first. Higher levels serve as search shortcuts.
+    for (std::size_t level = 0; level < node->height_; ++level) {
+      predecessors[level]->next_[level].store(node, std::memory_order_release);
+    }
+    if (node->height_ > old_height) {
+      height_.store(node->height_, std::memory_order_relaxed);
+    }
+  }
+
   static_assert(alignof(Node) <= alignof(std::max_align_t));
   static_assert(std::is_trivially_destructible_v<Node>);
   using Predecessors = std::array<Node*, kMaxHeight>;

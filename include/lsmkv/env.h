@@ -69,8 +69,11 @@ class Env {
                              std::vector<std::string>& output) = 0;
   // Closing the lock releases ownership. The caller must preserve the lock
   // file (including its inode) while any participant might use it.
+  // If supplied, created reports whether this acquisition made the inode.
+  // Failed acquisition can leave the inode in place.
   virtual Status LockFile(const std::string& path,
-                          std::unique_ptr<FileLock>& output) = 0;
+                          std::unique_ptr<FileLock>& output,
+                          bool* created = nullptr) = 0;
 };
 
 // Deterministic in-memory files, not a persistence or power-loss simulator.

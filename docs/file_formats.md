@@ -1,6 +1,6 @@
 # Binary file formats
 
-M1.1 implements the coding and checksum primitives below. M1.2 implements the internal-key format. M1.4 implements the batch and WAL formats below. The DB directory lifecycle is deferred to M1.5. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
+M1.1 implements the coding and checksum primitives below. M1.2 implements the internal-key format. M1.4 implements the batch and WAL formats below. M1.5 uses these formats in the public DB path. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
 
 ## Implemented primitives
 
@@ -49,7 +49,7 @@ Limits include 65,536 key bytes, 67,108,864 value bytes, 1,048,576 operations, a
 
 ## M1 physical WAL
 
-M1.5 will use `LOCK` and `000001.log`. The generic format uses 32,768-byte physical blocks. The last block may be short.
+M1.5 uses `LOCK` and `000001.log`. The generic format uses 32,768-byte physical blocks. The last block may be short.
 
 | Header offset | Size | Field |
 | --- | ---: | --- |
@@ -70,6 +70,16 @@ For payload `61 00 FF` and FULL type, the complete fragment is `56 61 BE 59 03 0
 Idle accepts FULL or FIRST. Collecting accepts MIDDLE or LAST. Only FULL and LAST complete a logical record. Scan results retain the logical start, end, and final physical-fragment offset. A checksummed fragment is still subject to placement, type, transition, and logical-size checks. A complete logical record is still subject to batch and sequence validation during replay.
 
 Normal recovery may remove only a structurally incomplete final suffix. It truncates to the end of the last complete, validated batch or zero when there is none. Complete zero padding at clean EOF may remain and contributes to the append offset. A partial zero-padding suffix is an incomplete tail. Paranoid mode rejects all incomplete tails. Both modes reject impossible headers, nonzero padding, invalid transitions, complete checksum failures, invalid logical batches, and discontinuous sequences. See the [recovery decision](design.md#2-single-wal-recovery-before-manifest).
+
+## M1 database directory
+
+```text
+database_directory/
+    LOCK
+    000001.log
+```
+
+The persistent regular `LOCK` file names the inode used for advisory ownership. There is no encoded lock payload. The sole WAL contains every batch since sequence one. A verified empty directory can initialize when creation is enabled. A pre-existing LOCK-only directory, a log without LOCK, and unexpected entries fail closed. CURRENT and MANIFEST names identify an unsupported format. A failed creation can leave filesystem entries in place. A later open of the complete layout re-establishes namespace synchronization and validates the WAL before use.
 
 ## Later format work
 
