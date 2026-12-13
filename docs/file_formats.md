@@ -29,6 +29,12 @@ Stored sequences are 1 through `0xFFFFFFFFFFFFFF`. Reject buffers shorter than e
 
 A seek boundary uses type 1 and allows sequence zero. The boundary at zero sorts after all stored versions of the same user. Valid stored entries always have a nonzero sequence. A nonzero seek boundary is byte-compatible with a stored value key and is distinguished by how it is used.
 
+## MemTable entries in RAM
+
+The entry is `canonical varint32 internal_key_length | internal_key_bytes | canonical varint32 value_length | value_bytes`. A record contains exactly these fields. The stored key length includes the eight-byte trailer and is 8 through 65,544. Value length is 0 through 67,108,864. Deletions require zero value length, while an empty value on a put is valid. For key `61` at sequence 1 with value `78`, the record is `09 61 01 01 00 00 00 00 00 00 01 78`.
+
+Decode from a bounded record Slice. Truncation, excess bytes, noncanonical or oversized lengths, invalid trailers, and nonempty deletion values return Corruption and preserve the output. The skip list compares a previously validated internal-key subspan and retains the bounded full record for value access. Node metadata and alignment gaps are outside the entry layout. This encoding lives in RAM in M1.3.
+
 ## Planned M1 directory and WAL
 
 M1 uses `LOCK` and `000001.log` until M2 adds CURRENT/MANIFEST. Each 32 KiB physical block contains fragments with a seven-byte header. Header offsets are 0–3 for masked CRC32C of type byte plus payload, 4–5 for the little-endian payload length, and 6 for type. The planned type values are 1 (FULL), 2 (FIRST), 3 (MIDDLE), and 4 (LAST). Fill any block remainder smaller than seven bytes with zeros. With exactly seven bytes left and a new nonempty record, emit a zero-payload FIRST to occupy the rest of the block and continue at the next block. Other zero-length physical fragments are invalid for this batch format. A fragment length cannot exceed the bytes available in its physical block.
@@ -41,7 +47,6 @@ Recovery tracks the end of the last validated logical record, including all its 
 
 | Format | Phase | Details still to document with code |
 | --- | --- | --- |
-| MemTable entries | M1.3 | Record layout and validated entry lengths |
 | SSTable | M2 | Blocks, restart arrays, handles, trailers, footer, and validation |
 | MANIFEST and CURRENT | M2 | VersionEdit fields, legacy WAL migration, and publication ordering |
 | Bloom filter block | M3 | Hash and probe derivation, filter serialization, and disabled-filter encoding |

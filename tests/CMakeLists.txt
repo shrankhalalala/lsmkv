@@ -5,6 +5,8 @@ add_executable(lsmkv_unit_tests
   unit/coding_test.cc
   unit/crc32c_test.cc
   unit/internal_key_test.cc
+  unit/memtable_test.cc
+  unit/skiplist_test.cc
   unit/slice_test.cc
   unit/smoke_test.cc
   unit/status_test.cc

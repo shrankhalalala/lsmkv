@@ -330,12 +330,117 @@ On Ubuntu ARM64, `ninja -C build/asan-ubsan -t commands lsmkv_unit_tests` and `n
 
 The review checked array ownership, allocation and accounting bounds, alignment and typed construction, view lifetimes, codec bounds and failure atomicity, and comparator laws. No implementation test failures were observed. Oversized and overflowing requests exercise deterministic arena failure paths. No live heap exhaustion or vector-allocator failure was injected. The implementation holds a fresh array under local RAII ownership until bookkeeping commits. Native x86-64 and x86-64 sanitizer runs remain unverified. Hardware without a CRC instruction set, extended alignment, and database-level publication and recovery are outside the verified cases. GitHub-hosted CI has yet to run against these changes. No benchmark workload ran. M1.2 introduced no new deviations from the original specification or the approved M1.0 decisions.
 
-## M1.3 · Proposed next phase
+## M1.3 · Concurrent skip list and versioned MemTable
 
-Awaiting authorization.
+Started from a clean `milestone/m1` at `a321287e9781546cc99fdbc15a2d764d74f01131`. Git confirmed `6857703` and the `m0` tag at `935d85a` as ancestors. The original specification matches M0. Prior approved utilities and public headers were preserved, including the lvalue-only Status diagnostic accessor.
 
-1. Choose a skip-list node layout and specify construction of every atomic pointer. Test maximum height 12 and reproducible randomized heights with branching factor four.
-2. Allocate aligned nodes from the arena, construct them with placement new, and add comparator-based search and serialized insertion.
-3. Define release publication of initialized links, acquire traversal, and the reader lifetime guarantee. Add single-writer, multiple-reader tests and run TSan.
-4. Define the MemTable record format, encode bounded key/value lengths, and validate stored keys before comparing them.
-5. Add versioned lookup using the committed sequence and the internal-key boundary. Check same-user matching and tombstone semantics, and test those outcomes against a reference model during concurrent reads.
+The private skip-list template uses arena-backed nodes with 12 initialized atomic links and a seeded geometric height. MemTable copies bounded records and keeps validated internal-key and record views. Its versioned lookup reports miss, value, or tombstone separately. See [implementation decisions](design.md#m13-implementation-decisions), [RAM record format](file_formats.md#memtable-entries-in-ram), and the [learning guide](m1-skiplist-memtable-guide.md).
+
+### Full test matrix
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | CTest elapsed |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, native M2 | Debug | Apple Clang 21.0.0 | 62 | 0 | 0 | 0.97 s |
+| macOS ARM64, native M2 | Release | Apple Clang 21.0.0 | 62 | 0 | 0 | 0.60 s |
+| macOS ARM64, native M2 | ASan/UBSan | Apple Clang 21.0.0 | 62 | 0 | 0 | 1.96 s |
+| macOS ARM64, native M2 | TSan | Apple Clang 21.0.0 | 62 | 0 | 0 | 2.92 s |
+| Ubuntu 24.04 ARM64, Docker VM | Debug | GCC 13.3.0 | 62 | 0 | 0 | 0.43 s |
+| Ubuntu 24.04 ARM64, Docker VM | Release | GCC 13.3.0 | 62 | 0 | 0 | 0.09 s |
+| Ubuntu 24.04 ARM64, Docker VM | ASan/UBSan | Clang 18.1.3 | 62 | 0 | 0 | 1.13 s |
+| Ubuntu 24.04 ARM64, Docker VM | TSan | Clang 18.1.3 | 62 | 0 | 0 | 0.97 s |
+| Ubuntu 24.04 x86-64, Docker emulation | Debug | GCC 13.3.0 | 62 | 0 | 0 | 1.91 s |
+
+The 62 distinct tests include 46 baseline cases, 6 new skip-list cases, and 10 new MemTable cases. All 558 full-matrix executions passed. The focused macOS Debug builds passed six skip-list and ten MemTable tests. ASan, UBSan, and TSan reported no findings. Clang's static analyzer reported zero diagnostics for MemTable and an explicit instantiation of the entire skip-list template. The Ninja command lists confirmed instrumentation of the MemTable source, both test sources, and the test executable link.
+
+### Concurrent repetitions and resource measurements
+
+Each concurrent test uses one writer and four readers, explicit checkpoints, and scoped joins. Skip-list readers compare published keys and payloads, and check traversal order and growth in observed height. MemTable readers compare a test-only release/acquire watermark and historical reads against immutable precomputed histories.
+
+| TSan repetition run | Skip-list test | MemTable test | Elapsed |
+| --- | ---: | ---: | ---: |
+| Native macOS ARM64 | 25 of 25 | 25 of 25 | 14.68 s |
+| Ubuntu ARM64 | 25 of 25 | 25 of 25 | 11.24 s |
+
+All 100 additional concurrent executions passed with no reported diagnostics. The skip-list writer inserts 1,024 records using seed `97723`. The MemTable writer inserts 1,536 operations over 13 keys using height seed `48313`. Both checkpoint every 32 operations. Other fixed seeds are `71233` for shuffled insertion, `80423` for distribution, `20261213` for the randomized MemTable history, and `99519` for that table's heights. The distribution test samples 8,192 heights and tests the cap with an explicit bit pattern.
+
+The native node layout probe reported 128 bytes per node, 8-byte node alignment, and 8 bytes per atomic pointer. Native macOS Debug `time -l` measured 204,357,632 bytes maximum RSS and 0.06 s for the exact 64 MiB value and one-byte-over test. A separate invocation of both concurrent tests measured 3,637,248 bytes maximum RSS and 0.03 s. These are test measurements. No benchmark workload ran.
+
+### Commands
+
+Native macOS used Apple Clang 21.0.0, CMake 4.3.3, and Ninja 1.13.2. The four full-matrix commands repeat the established CMake presets.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:/opt/homebrew/bin:$PATH"
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^SkipListTest\.'
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^MemTableTest\.'
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m13-ctest.log" 2>&1 || { cat "build/$preset/m13-ctest.log"; exit 1; }
+done
+ctest --preset tsan --output-on-failure -j 1 -R '^(SkipListTest.ConcurrentSearchAndTraversal|MemTableTest.ConcurrentWatermarkAndHistoricalReads)$' --repeat until-fail:25
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter=MemTableTest.AcceptsMaximumValueAndRejectsOneMoreByte
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter='SkipListTest.ConcurrentSearchAndTraversal:MemTableTest.ConcurrentWatermarkAndHistoricalReads'
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror src/memtable/{memtable.h,memtable.cc,skiplist.h} tests/unit/{memtable_test.cc,skiplist_test.cc,concurrent_readers.h}
+actionlint .github/workflows/ci.yml
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/memtable/memtable.cc -o build/debug/m13-memtable.plist
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc -x c++ - -o build/debug/m13-skiplist.plist <<'CPP'
+#include "db/internal_key.h"
+#include "memtable/skiplist.h"
+template class lsmkv::SkipList<lsmkv::InternalKeyComparator>;
+CPP
+ninja -C build/asan-ubsan -t commands lsmkv_unit_tests
+ninja -C build/tsan -t commands lsmkv_unit_tests
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code a321287 -- include src/db src/util .github/workflows/ci.yml CMakePresets.json
+```
+
+Linux used CMake 3.28.3 and Ninja 1.11.1. Disposable Docker containers had two CPUs, 2 GiB, and a read-only repository mount. GCC built Debug and Release. ARM64 ASan/UBSan and TSan used Clang 18.1.3. Dependency source overrides reused pinned sources already fetched on macOS.
+
+```sh
+docker run -d --name lsmkv-m13-arm64 --platform linux/arm64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker run -d --name lsmkv-m13-amd64 --platform linux/amd64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m13-arm64 bash -ec 'sed -i "s/^Components:.*/Components: main universe/" /etc/apt/sources.list.d/ubuntu.sources; apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ clang-18 libclang-rt-18-dev >/tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m13-amd64 bash -ec 'sed -i "s/^Components:.*/Components: main universe/" /etc/apt/sources.list.d/ubuntu.sources; apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ >/tmp/lsmkv-apt.log 2>&1'
+```
+
+The following build loop ran inside each container, with all four presets on ARM64 and only Debug on emulated x86-64. The TSan repetition command shown above ran inside the ARM64 container as well.
+
+```bash
+uname -sm
+cmake --version | head -1
+ninja --version
+g++ --version | head -1
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in $presets; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m13-ctest.log" 2>&1 || { cat "build/$preset/m13-ctest.log"; exit 1; }
+done
+```
+
+### Review findings and limitations
+
+No implementation test failures were observed. During implementation review, record storage was changed to explicitly construct a char array before copying bytes. Search retains the exact compared successor to avoid a reload race. The review checked object lifetime, alignment, bounds, immutable references, checked sequence and record sizes, initialization before release publication, and race-free test inputs and teardown. No underlying allocator failure was injected. Limits, malformed data, and duplicate rejection exercise deterministic failure paths. A real node allocation failure can leave an unlinked record until arena teardown. TSan results cover the schedules exercised and do not establish correctness for all possible schedules.
+
+Native x86-64, x86-64 sanitizers, GitHub-hosted CI for M1.3, real allocation failures, and database-level sequence publication remain unverified. This phase adds no specification deviations or owner-approval decisions.
+
+## M1.4 · Proposed next phase
+
+Awaiting technical review and authorization.
+
+1. Define WriteBatch ownership, validate operation counts and byte limits, reserve the sequence range, and implement bounded batch serialization and decoding.
+2. Define the filesystem interface for checked writes, synchronization, and truncation. Preserve the approved macOS strong-sync policy and expose failure paths for tests.
+3. Implement WAL physical records, 32 KiB block boundaries, fragment types, and masked CRC32C. Test checksums, boundaries, and short writes.
+4. Reassemble complete logical records and validate batches before applying them. Test truncated headers, missing fragments, checksum corruption, and sequence validation.
+5. Apply the approved normal and paranoid recovery rules. Repair only a structurally incomplete tail, truncate at the last valid boundary, sync the repair, and resume with the correct file offset.

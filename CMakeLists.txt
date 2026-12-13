@@ -19,6 +19,7 @@ endif()
 
 add_library(lsmkv STATIC
   src/db/internal_key.cc
+  src/memtable/memtable.cc
   src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc
