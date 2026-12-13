@@ -78,15 +78,627 @@ PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH" cmake --preset release -B build/offl
   -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/private/tmp/lsmkv-m0-deps/benchmark-1.9.4
 ```
 
-## M1 · In-memory store and WAL
+## M1.0 · Architectural contracts
 
-Awaiting authorization.
+Documented the sequence range, pre-MANIFEST WAL lifecycle, writer publication protocol, error outcomes, durability tiers, workload sizes, and API ownership. The owner reviewed M1.0 and M1.1 and approved three contracts.
 
-### Proposed implementation order
+- **macOS strong sync.** Return an appropriate error when `F_FULLFSYNC` and the required namespace barriers cannot establish strong durability. Weaker synchronization alone cannot satisfy the strong request. Filesystem-specific validation remains future work.
+- **Batch limits.** Enforce 128 MiB per encoded logical batch and 1,048,576 operations per batch, with the existing 64 KiB key and 64 MiB value limits. The future group-commit target limits aggregation and permits any single otherwise valid batch.
+- **Conservative WAL recovery.** Normal mode repairs structurally incomplete EOF tails. Both modes reject complete checksum-invalid records, interior corruption, and ambiguous corruption. Paranoid mode also rejects incomplete tails.
 
-1. Resolve the M1 API, persisted formats, sequence, batch visibility, and recovery decisions in [design decisions](design.md).
-2. Implement and test `Slice`, `Status`, fixed-width and varint coding, and portable CRC32C. Add architecture-specific CRC paths with vector parity tests.
-3. Implement and test the arena, internal-key comparator, skip list, and memtable, including concurrent readers and ownership.
-4. Implement WriteBatch encoding and validation, a minimal POSIX I/O boundary, and WAL writing and replay. Exercise fragmentation, truncation, and corruption cases with byte-level tests.
-5. Wire an M1-only DB with directory ownership, Put/Get/Delete, batch visibility, acknowledgement rules, and reopen recovery.
-6. Run the component suite, SIGKILL recovery test, and the specified 1M-operation differential workload without flush. Record commands and results before requesting the next milestone.
+These are approved contracts for later implementation. The original specification is preserved. See the [numbered design decisions](design.md#m10-architectural-contracts) and [binary formats](file_formats.md).
+
+## M1.1 · Foundational utilities
+
+Implemented Slice, Status, fixed-width and canonical bounded varint coding, length-prefixed byte views, and CRC32C. Tests cover binary data, buffer lifetimes, copy/move behavior, preserved decoder arguments on failure, known byte sequences, length boundaries, seeded round trips, alignment, CRC extension/masking, concurrent calls, and hardware parity. The M0 smoke test is included in the 28-case suite. See the [technical learning guide](m1-foundations-guide.md).
+
+`lsmkv::lsmkv` now names a static library. Public headers live under `include/lsmkv`. Coding and CRC headers remain internal under `src/util`. The library and combined unit-test executable opt into the existing warning and sanitizer target. The dependency pins, presets, and CI workflow are the M0 versions.
+
+### Build and test results
+
+All rows configured and built successfully. Failed and skipped counts are zero in every row.
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | Result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| macOS 27.2.1 ARM64, native M2 | Debug | Apple Clang 21.0.0 | 28 | 0 | 0 | Pass |
+| macOS 27.2.1 ARM64, native M2 | Release | Apple Clang 21.0.0 | 28 | 0 | 0 | Pass |
+| macOS 27.2.1 ARM64, native M2 | ASan/UBSan | Apple Clang 21.0.0 | 28 | 0 | 0 | Pass |
+| macOS 27.2.1 ARM64, native M2 | TSan | Apple Clang 21.0.0 | 28 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Debug | GCC 13.3.0 | 28 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Release | GCC 13.3.0 | 28 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | ASan/UBSan | Clang 18.1.3 | 28 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | TSan | Clang 18.1.3 | 28 | 0 | 0 | Pass |
+| Ubuntu 24.04 x86-64, Docker emulation | Debug | GCC 13.3.0 | 28 | 0 | 0 | Pass |
+
+No ASan, UBSan, or TSan findings were reported by the required suites. Verified the macOS Ninja compile commands and executable link commands for both sanitizer presets. The four macOS CTest runs took 0.51, 0.40, 1.12, and 1.63 seconds in table order. The Ubuntu ARM64 CTest runs took 0.04, 0.02, 0.13, and 0.14 seconds in table order. A separate macOS Debug invocation of the unit test executable took 0.01 seconds and reported 2,801,664 bytes maximum RSS. These are test measurements for this phase.
+
+### CRC32C verification
+
+| Platform and path | Compiled | Feature available at runtime | Executed | Compared with software |
+| --- | --- | --- | --- | --- |
+| macOS ARM64 CRC instructions | Yes | Yes, reported by macOS | Yes | Passed |
+| Ubuntu ARM64 CRC instructions | Yes | Yes, Linux HWCAP_CRC32 | Yes | Passed |
+| Ubuntu x86-64 SSE4.2 | Yes | Yes, advertised to the emulated guest | Yes, emulated environment | Passed |
+
+The portable table was exercised directly and compared to known vectors and a separate bitwise reference. Disassembly confirmed ARM `crc32cx`/`crc32cb` and x86 `crc32` instructions in the corresponding libraries. Native x86-64 execution, 32-bit x86 execution, x86-64 sanitizer configurations, big-endian behavior, and runtime dispatch on a machine with checksum instructions absent remain unverified. The hardware tests directly call the runtime-eligible function and report when a backend is unavailable. GitHub-hosted CI has yet to run against these changes.
+
+### Commands executed
+
+M0 Git checkpoint resolved to commit `06d507a` on `milestone/m1`. The worktree started clean.
+
+```sh
+git status --short --branch
+git branch --show-current
+git log -12 --oneline --decorate
+git remote -v
+git merge-base --is-ancestor m0 HEAD
+git rev-parse HEAD 'm0^{commit}'
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+```
+
+Native macOS with Apple Clang 21.0.0, CMake 4.3.3, and Ninja 1.13.2. Ran the Debug triplet incrementally after Slice/Status, coding, and CRC32C integration, then ran the complete matrix.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH"
+set -e
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m11-ctest.log" 2>&1 || { cat "build/$preset/m11-ctest.log"; exit 1; }
+  tail -4 "build/$preset/m11-ctest.log"
+done
+ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+ninja -C build/asan-ubsan -t commands lsmkv_unit_tests
+ninja -C build/tsan -t commands lsmkv_unit_tests
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests > build/debug/m11-unit-time.log 2>&1
+```
+
+Ubuntu ARM64 reused the M0 Ubuntu 24.04 container setup with a read-only repository mount, two CPU slots, and 2 GiB memory. The compiled architecture was Linux aarch64. CMake 3.28.3 and Ninja 1.11.1 were installed in the container.
+
+```sh
+docker run -d --name lsmkv-m11-arm64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m11-arm64 bash -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ clang-18 libclang-rt-18-dev > /tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m11-arm64 bash -ec 'uname -sm; cmake --version; ninja --version; g++ --version | head -1; clang++-18 --version | head -1; grep -m1 "^Features" /proc/cpuinfo'
+docker exec lsmkv-m11-arm64 bash -ec '
+  mkdir -p /tmp/lsmkv
+  cd /tmp/lsmkv
+  cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+  for preset in debug release asan-ubsan tsan; do
+    if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+      export CC=clang-18 CXX=clang++-18
+    fi
+    cmake --preset "$preset"
+    cmake --build --preset "$preset"
+    ctest --preset "$preset" --output-on-failure > "build/$preset/m11-ctest.log" 2>&1 || { cat "build/$preset/m11-ctest.log"; exit 1; }
+    tail -4 "build/$preset/m11-ctest.log"
+  done
+  ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+'
+```
+
+The Docker amd64 image ran under emulation on the ARM64 host.
+
+```sh
+docker run -d --name lsmkv-m11-amd64 --platform linux/amd64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m11-amd64 bash -ec 'uname -sm; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ > /tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m11-amd64 bash -ec '
+  uname -sm
+  g++ --version | head -1
+  mkdir -p /tmp/lsmkv
+  cd /tmp/lsmkv
+  cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+  cmake --preset debug
+  cmake --build --preset debug
+  ctest --preset debug --output-on-failure
+  ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+'
+```
+
+Formatting, the existing CI workflow, documentation links, and the Git diff were checked.
+
+```sh
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror include/lsmkv/{slice,status}.h src/util/{coding.h,coding.cc,crc32c.h,crc32c.cc,status.cc} tests/unit/{coding,crc32c,slice,smoke,status}_test.cc
+/private/tmp/lsmkv-m0-deps/bin/actionlint .github/workflows/ci.yml
+git diff --check
+otool -tvV build/debug/liblsmkv.a | rg -m3 'crc32c[xb]'
+docker exec lsmkv-m11-arm64 bash -ec 'objdump -d /tmp/lsmkv/build/debug/liblsmkv.a | grep -m3 -E "[[:space:]]crc32c[xb]"'
+docker exec lsmkv-m11-amd64 bash -ec 'objdump -d /tmp/lsmkv/build/debug/liblsmkv.a | grep -m3 -Ei "[[:space:]]crc32[bwlq]?[[:space:]]"'
+```
+
+### Failures and limitations
+
+No implementation test failures were observed during the incremental and final builds. The sandbox blocked the `kern.clockrate` lookup from macOS `time -l`; the test process passed and the resource-reporting command exited with a permissions error. Rerunning the same command with host access collected RSS successfully. Google Benchmark's optional configure probes can report unsupported compiler flags or platform features; the Release configurations and builds succeeded.
+
+No WAL/DB behavior, filesystem sync semantics, storage failure injection, or DB-level fuzz harness exists in M1.1. The planned recovery guarantees and workload tiers remain unverified. No benchmark workloads were run and no benchmark numbers were produced.
+
+### Final M1.1 scoped review
+
+Found one lifetime gap. `Status::message()` could return a view into a temporary Status. The accessor now requires an lvalue, and `ToString()` remains available on temporaries for an owned result. Compile-time regression checks rejected the original API and passed after the fix for mutable and const lvalues and rvalues.
+
+The review found no further defects within the documented preconditions. Slice and decoded fields borrow live, stable storage. The length-prefix encoder requires disjoint source and destination storage. Fixed-width and varint reads check bounds, varints check payload width before shifting, and each decoder updates the caller's cursor and output only after validation. CRC hardware word loads use bounded `memcpy`, and runtime feature checks guard the architecture-specific functions. The fallback on a CPU without hardware CRC remains unverified.
+
+After the fix, all 28 tests passed in each native macOS ARM64 preset (Debug, Release, ASan/UBSan, and TSan), with zero failures or skips and no sanitizer diagnostics. The focused CRC test executed ARM64 CRC instructions and matched software. Clang's static analyzer reported no findings for Status, coding, or CRC32C. Formatting and the M0 specification comparison passed.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH"
+for preset in debug release asan-ubsan tsan; do
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure
+done
+ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+for component in status coding crc32c; do
+  xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc "src/util/$component.cc" -o "build/debug/m11-review-$component.plist"
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror include/lsmkv/status.h tests/unit/status_test.cc
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+```
+
+The post-fix Debug build on emulated Ubuntu 24.04 x86-64 (GCC 13.3.0) also passed all 28 tests, with zero failures or skips. The focused SSE4.2 test executed and matched software. Inside the disposable Docker container, the configure command was `cmake --preset debug -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src`, using the pinned source already fetched on the host through the read-only mount. The build and CTest commands were the Debug invocations above.
+
+## M1.2 · Arena, internal keys, and sequence reservation
+
+Started from a clean `milestone/m1` worktree at corrected checkpoint `6857703`. The `m0` tag resolved to `935d85a` and is an ancestor of the starting commit. Checked the existing M0 and M1.0/M1.1 files, approved contracts, and lvalue-only `Status::message()` before editing. The earlier hashes recorded above describe the pre-attribution-correction history.
+
+- Arena implements 4 KiB shared blocks, dedicated blocks for requests above 1024 bytes, checked accounting, aligned raw storage, and stable addresses.
+- Internal keys implement the fixed little-endian trailer, checked stored-entry parsing, borrowed and owning APIs, and an allocation-free comparator. Synthetic lookup boundaries permit sequence zero. The sorted-collection tests demonstrate visibility, tombstones, and next-user-key rejection.
+- Sequence reservation computes checked ranges without publishing a commit or owning mutable sequence state.
+- CMake adds two private library sources and two unit-test sources to the existing targets. See [implementation decisions](design.md#m12-implementation-decisions), [binary formats](file_formats.md#internal-keys), and the [learning guide](m1-arena-internal-keys-guide.md).
+
+### Test results
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | Result |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| macOS ARM64, native M2 | Debug | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | Release | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | ASan/UBSan | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| macOS ARM64, native M2 | TSan | Apple Clang 21.0.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Debug | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | Release | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | ASan/UBSan | Clang 18.1.3 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 ARM64, Docker VM | TSan | Clang 18.1.3 | 46 | 0 | 0 | Pass |
+| Ubuntu 24.04 x86-64, emulated Docker | Debug | GCC 13.3.0 | 46 | 0 | 0 | Pass |
+
+The required sanitizer runs reported no ASan, UBSan, or TSan findings. Both Linux environments used CMake 3.28.3 and Ninja 1.11.1. ARM64 CTest elapsed times for Debug, Release, ASan/UBSan, and TSan were 0.04, 0.06, 0.26, and 0.22 seconds. Emulated x86-64 Debug took 0.90 seconds. The focused CRC run exercised ARM64 instructions and emulated SSE4.2, with software parity in both environments.
+
+### Commands and other checks
+
+Native macOS used Apple Clang 21.0.0, CMake 4.3.3, and Ninja 1.13.2. Focused Debug runs passed 8 arena cases and then 10 internal-key and sequence cases. All 46 cases passed in each full macOS run. The measured CTest elapsed times for Debug, Release, ASan/UBSan, and TSan were 0.63, 0.44, 1.28, and 1.87 seconds.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:/opt/homebrew/bin:$PATH"
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^ArenaTest\.'
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^(InternalKey|SequenceReservation)Test\.'
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m12-ctest.log" 2>&1 || { cat "build/$preset/m12-ctest.log"; exit 1; }
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror src/{db/internal_key,util/arena}.{h,cc} tests/unit/{arena,internal_key}_test.cc
+/private/tmp/lsmkv-m0-deps/bin/actionlint .github/workflows/ci.yml
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/util/arena.cc -o build/debug/m12-arena.plist
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/db/internal_key.cc -o build/debug/m12-internal-key.plist
+ninja -C build/asan-ubsan -t commands lsmkv_unit_tests
+ninja -C build/tsan -t commands lsmkv_unit_tests
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code 6857703 -- include/lsmkv/status.h .github/workflows/ci.yml CMakePresets.json
+```
+
+Formatting and workflow lint passed. Clang's static analyzer reported zero diagnostics for both new implementation files. The Ninja command lists confirmed the sanitizer flags on both new implementations, both new tests, and the test link. Documentation paths resolved. The original specification and the M1.1 Status header matched their Git checkpoints.
+
+Linux used the previous Ubuntu 24.04 Docker approach with explicit image platforms, a read-only repository mount, two CPUs, and 2 GiB memory per container. The daemon socket was initially absent. Starting Docker Desktop restored access. An initial readiness wait expired while apt was downloading packages, so the first build attempts ended with CMake and Ninja absent. The successful retries began only after installation completed. The containers reused the pinned Google dependency sources through the mount.
+
+```sh
+docker desktop start --detach
+docker run -d --name lsmkv-m12-arm64 --platform linux/arm64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker run -d --name lsmkv-m12-amd64 --platform linux/amd64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m12-arm64 bash -ec 'uname -sm; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ clang-18 libclang-rt-18-dev > /tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m12-amd64 bash -ec 'uname -sm; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ > /tmp/lsmkv-apt.log 2>&1'
+```
+
+After each toolchain was installed, the container ran the commands below, with `presets="debug release asan-ubsan tsan"` for ARM64 and `presets="debug"` for the emulated x86-64 run.
+
+```bash
+uname -sm
+cmake --version | head -1
+ninja --version
+g++ --version | head -1
+# On ARM64:
+# clang++-18 --version | head -1
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in $presets; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m12-ctest.log" 2>&1 || { cat "build/$preset/m12-ctest.log"; exit 1; }
+done
+ctest --preset debug -V -R HardwareMatchesSoftwareWhenRuntimeSupported
+```
+
+On Ubuntu ARM64, `ninja -C build/asan-ubsan -t commands lsmkv_unit_tests` and `ninja -C build/tsan -t commands lsmkv_unit_tests` also confirmed instrumentation for both new library objects, both new test objects, and the test link.
+
+### Review and limitations
+
+The review checked array ownership, allocation and accounting bounds, alignment and typed construction, view lifetimes, codec bounds and failure atomicity, and comparator laws. No implementation test failures were observed. Oversized and overflowing requests exercise deterministic arena failure paths. No live heap exhaustion or vector-allocator failure was injected. The implementation holds a fresh array under local RAII ownership until bookkeeping commits. Native x86-64 and x86-64 sanitizer runs remain unverified. Hardware without a CRC instruction set, extended alignment, and database-level publication and recovery are outside the verified cases. GitHub-hosted CI has yet to run against these changes. No benchmark workload ran. M1.2 introduced no new deviations from the original specification or the approved M1.0 decisions.
+
+## M1.3 · Concurrent skip list and versioned MemTable
+
+Started from a clean `milestone/m1` at `a321287e9781546cc99fdbc15a2d764d74f01131`. Git confirmed `6857703` and the `m0` tag at `935d85a` as ancestors. The original specification matches M0. Prior approved utilities and public headers were preserved, including the lvalue-only Status diagnostic accessor.
+
+The private skip-list template uses arena-backed nodes with 12 initialized atomic links and a seeded geometric height. MemTable copies bounded records and keeps validated internal-key and record views. Its versioned lookup reports miss, value, or tombstone separately. See [implementation decisions](design.md#m13-implementation-decisions), [RAM record format](file_formats.md#memtable-entries-in-ram), and the [learning guide](m1-skiplist-memtable-guide.md).
+
+### Full test matrix
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | CTest elapsed |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| macOS ARM64, native M2 | Debug | Apple Clang 21.0.0 | 62 | 0 | 0 | 0.97 s |
+| macOS ARM64, native M2 | Release | Apple Clang 21.0.0 | 62 | 0 | 0 | 0.60 s |
+| macOS ARM64, native M2 | ASan/UBSan | Apple Clang 21.0.0 | 62 | 0 | 0 | 1.96 s |
+| macOS ARM64, native M2 | TSan | Apple Clang 21.0.0 | 62 | 0 | 0 | 2.92 s |
+| Ubuntu 24.04 ARM64, Docker VM | Debug | GCC 13.3.0 | 62 | 0 | 0 | 0.43 s |
+| Ubuntu 24.04 ARM64, Docker VM | Release | GCC 13.3.0 | 62 | 0 | 0 | 0.09 s |
+| Ubuntu 24.04 ARM64, Docker VM | ASan/UBSan | Clang 18.1.3 | 62 | 0 | 0 | 1.13 s |
+| Ubuntu 24.04 ARM64, Docker VM | TSan | Clang 18.1.3 | 62 | 0 | 0 | 0.97 s |
+| Ubuntu 24.04 x86-64, Docker emulation | Debug | GCC 13.3.0 | 62 | 0 | 0 | 1.91 s |
+
+The 62 distinct tests include 46 baseline cases, 6 new skip-list cases, and 10 new MemTable cases. All 558 full-matrix executions passed. The focused macOS Debug builds passed six skip-list and ten MemTable tests. ASan, UBSan, and TSan reported no findings. Clang's static analyzer reported zero diagnostics for MemTable and an explicit instantiation of the entire skip-list template. The Ninja command lists confirmed instrumentation of the MemTable source, both test sources, and the test executable link.
+
+### Concurrent repetitions and resource measurements
+
+Each concurrent test uses one writer and four readers, explicit checkpoints, and scoped joins. Skip-list readers compare published keys and payloads, and check traversal order and growth in observed height. MemTable readers compare a test-only release/acquire watermark and historical reads against immutable precomputed histories.
+
+| TSan repetition run | Skip-list test | MemTable test | Elapsed |
+| --- | ---: | ---: | ---: |
+| Native macOS ARM64 | 25 of 25 | 25 of 25 | 14.68 s |
+| Ubuntu ARM64 | 25 of 25 | 25 of 25 | 11.24 s |
+
+All 100 additional concurrent executions passed with no reported diagnostics. The skip-list writer inserts 1,024 records using seed `97723`. The MemTable writer inserts 1,536 operations over 13 keys using height seed `48313`. Both checkpoint every 32 operations. Other fixed seeds are `71233` for shuffled insertion, `80423` for distribution, `20261213` for the randomized MemTable history, and `99519` for that table's heights. The distribution test samples 8,192 heights and tests the cap with an explicit bit pattern.
+
+The native node layout probe reported 128 bytes per node, 8-byte node alignment, and 8 bytes per atomic pointer. Native macOS Debug `time -l` measured 204,357,632 bytes maximum RSS and 0.06 s for the exact 64 MiB value and one-byte-over test. A separate invocation of both concurrent tests measured 3,637,248 bytes maximum RSS and 0.03 s. These are test measurements. No benchmark workload ran.
+
+### Commands
+
+Native macOS used Apple Clang 21.0.0, CMake 4.3.3, and Ninja 1.13.2. The four full-matrix commands repeat the established CMake presets.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:/opt/homebrew/bin:$PATH"
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^SkipListTest\.'
+cmake --preset debug && cmake --build --preset debug && ctest --preset debug --output-on-failure -R '^MemTableTest\.'
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m13-ctest.log" 2>&1 || { cat "build/$preset/m13-ctest.log"; exit 1; }
+done
+ctest --preset tsan --output-on-failure -j 1 -R '^(SkipListTest.ConcurrentSearchAndTraversal|MemTableTest.ConcurrentWatermarkAndHistoricalReads)$' --repeat until-fail:25
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter=MemTableTest.AcceptsMaximumValueAndRejectsOneMoreByte
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter='SkipListTest.ConcurrentSearchAndTraversal:MemTableTest.ConcurrentWatermarkAndHistoricalReads'
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror src/memtable/{memtable.h,memtable.cc,skiplist.h} tests/unit/{memtable_test.cc,skiplist_test.cc,concurrent_readers.h}
+actionlint .github/workflows/ci.yml
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc src/memtable/memtable.cc -o build/debug/m13-memtable.plist
+xcrun clang++ --analyze -std=c++17 -Iinclude -Isrc -x c++ - -o build/debug/m13-skiplist.plist <<'CPP'
+#include "db/internal_key.h"
+#include "memtable/skiplist.h"
+template class lsmkv::SkipList<lsmkv::InternalKeyComparator>;
+CPP
+ninja -C build/asan-ubsan -t commands lsmkv_unit_tests
+ninja -C build/tsan -t commands lsmkv_unit_tests
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code a321287 -- include src/db src/util .github/workflows/ci.yml CMakePresets.json
+```
+
+Linux used CMake 3.28.3 and Ninja 1.11.1. Disposable Docker containers had two CPUs, 2 GiB, and a read-only repository mount. GCC built Debug and Release. ARM64 ASan/UBSan and TSan used Clang 18.1.3. Dependency source overrides reused pinned sources already fetched on macOS.
+
+```sh
+docker run -d --name lsmkv-m13-arm64 --platform linux/arm64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker run -d --name lsmkv-m13-amd64 --platform linux/amd64 --memory 2g --cpus 2 --mount "type=bind,src=$PWD,dst=/source,readonly" ubuntu:24.04 sleep infinity
+docker exec lsmkv-m13-arm64 bash -ec 'sed -i "s/^Components:.*/Components: main universe/" /etc/apt/sources.list.d/ubuntu.sources; apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ clang-18 libclang-rt-18-dev >/tmp/lsmkv-apt.log 2>&1'
+docker exec lsmkv-m13-amd64 bash -ec 'sed -i "s/^Components:.*/Components: main universe/" /etc/apt/sources.list.d/ubuntu.sources; apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates cmake ninja-build g++ >/tmp/lsmkv-apt.log 2>&1'
+```
+
+The following build loop ran inside each container, with all four presets on ARM64 and only Debug on emulated x86-64. The TSan repetition command shown above ran inside the ARM64 container as well.
+
+```bash
+uname -sm
+cmake --version | head -1
+ninja --version
+g++ --version | head -1
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in $presets; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" --output-on-failure > "build/$preset/m13-ctest.log" 2>&1 || { cat "build/$preset/m13-ctest.log"; exit 1; }
+done
+```
+
+### Review findings and limitations
+
+No implementation test failures were observed. During implementation review, record storage was changed to explicitly construct a char array before copying bytes. Search retains the exact compared successor to avoid a reload race. The review checked object lifetime, alignment, bounds, immutable references, checked sequence and record sizes, initialization before release publication, and race-free test inputs and teardown. No underlying allocator failure was injected. Limits, malformed data, and duplicate rejection exercise deterministic failure paths. A real node allocation failure can leave an unlinked record until arena teardown. TSan results cover the schedules exercised and do not establish correctness for all possible schedules.
+
+Native x86-64, x86-64 sanitizers, GitHub-hosted CI for M1.3, real allocation failures, and database-level sequence publication remain unverified. This phase adds no specification deviations or owner-approval decisions.
+
+## M1.4 · WriteBatch, Env, and standalone WAL
+
+Implemented on `milestone/m1` starting at `e689e2a1277a980950fde50f5bc72507fe86adbe`. The starting worktree was clean. M0 tag resolves to `935d85a4b5739389bc5e3bee7255b5e99b2a1a3d`. M1.0/M1.1 (`6857703`) and M1.2 (`a321287`) are ancestors of M1.3. The original specification matches M0. This phase integrates the six implementation files into `lsmkv::lsmkv` and adds a CTest-discovered test suite extension plus an instrumented subprocess lock probe. The existing presets, warning settings, dependency pins, and CI workflow were retained.
+
+### Full test matrix
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | CTest wall time |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | Debug | Apple Clang 21.0.0 | 95 | 0 | 0 | 4.01 s |
+| Native macOS ARM64 | Release | Apple Clang 21.0.0 | 95 | 0 | 0 | 1.53 s |
+| Native macOS ARM64 | ASan/UBSan | Apple Clang 21.0.0 | 95 | 0 | 0 | 9.90 s |
+| Native macOS ARM64 | TSan | Apple Clang 21.0.0 | 95 | 0 | 0 | 28.26 s |
+| Ubuntu 24.04 ARM64 container | Debug | GCC 13.3.0 | 95 | 0 | 0 | 1.95 s |
+| Ubuntu 24.04 ARM64 container | Release | GCC 13.3.0 | 95 | 0 | 0 | 0.43 s |
+| Ubuntu 24.04 ARM64 container | ASan/UBSan | Clang 18.1.3 | 95 | 0 | 0 | 5.53 s |
+| Ubuntu 24.04 ARM64 container | TSan | Clang 18.1.3 | 95 | 0 | 0 | 11.11 s |
+| Emulated Ubuntu 24.04 x86-64 container | Debug | GCC 13.3.0 | 95 | 0 | 0 | 8.54 s |
+
+95 distinct tests, including 33 new cases, and 855 successful full-suite executions. No sanitizer findings were reported. Ninja compile command inspection confirmed the sanitizer flags on the library, test executable, and lock probe. Clang static analysis reported zero diagnostics across the six new implementation files. Formatting, workflow lint, and Git whitespace checks passed. Native tools were CMake 4.3.3, Ninja 1.13.2, clang-format 22.1.6, and actionlint 1.7.11. Ubuntu used CMake 3.28.3 and Ninja 1.11.1. Compared Linux input CMake and C++ files against the working tree byte for byte.
+
+### Fault injection, resource use, and limitations
+
+The POSIX I/O tests checked short reads and writes, `EINTR`, zero-progress writes, EOF, and error propagation. Real temporary files covered namespace operations and lock contention across independent opens and processes. The WAL wrapper injected a failure before writing, after an arbitrary prefix, on header and payload writes, and during read, size validation, truncate, sync, and close. A truncate followed by a failed sync produced no writer, including on a clean rescan with another failed sync. The file open tests covered exclusive creation conflicts and missing append targets. Truncation tests cut a small multi-record WAL at every byte and a fragmented WAL at block boundaries plus 64 seeded draws. The seeds were `20261214` for logical batch content, `20261215` for fragmented-log cuts, and `0x4d313457` for varying binary batch contents and offsets. Known byte fixtures independently tested the format and CRC.
+
+Native Debug measurements used macOS `/usr/bin/time -l` with one test per process. These timings are test runtimes and include fixture work.
+
+| Case | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Exact 128 MiB physical WAL round trip and one-byte-over-limit rejection | 1.88 s | 405,602,304 bytes (386.8 MiB) |
+| Reject oversized continuation before reading its payload | 0.37 s | 271,990,784 bytes (259.4 MiB) |
+| Maximum key and value and cumulative-limit rejection | 0.07 s | 204,996,608 bytes (195.5 MiB) |
+
+The writer streams from caller memory. The reader requests bounded geometric growth for one assembled record and uses a 32 KiB block buffer. Old and new string allocations can overlap during growth. Allocator rounding and the test process contribute to RSS beyond logical payload size. The max WAL fixture frees its input before decoding. Batch encoding holds the owned body and serialized output. Batch decoding and replay iteration allocate no per-operation storage. Files of unbounded total length are streamed one record at a time. M1 DB memory limits are separate from the size cap on one encoded batch.
+
+The native macOS test printed `file sync: OK; directory sync: OK` for its temporary filesystem. Device-level persistence, real power cuts, behavior on other macOS filesystems, network-filesystem lock semantics, native x86-64, x86-64 sanitizer configurations, and forced allocator failure remain unverified. The in-memory Env and injected truncations exercise logical behavior only. Linux runs used containers on the Mac. M1.4 has no hosted CI result while the changes are uncommitted. The specification and previously approved policy remain the reference. This implementation records choices for deferred mutator errors, generic zero-length records, and sync on every recovery reopen. None changes the approved format or policy.
+
+### Commands executed
+
+Native builds and tests used the preset loop below. Logs remain under `build/<preset>/m14-ctest.log`.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH"
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m14-ctest.log" 2>&1
+done
+ctest --preset debug -V -R EnvTest.PosixSyncReportsPlatformSupportAndErrors
+for test in LogWriterTest.MaximumLogicalRecordOnDisk LogReaderTest.OversizedLogicalRecordHeaderIsCorruptionBeforePayloadRead; do
+  /usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter="$test"
+done
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter=WriteBatchTest.AcceptsMaximumKeyAndValue
+```
+
+The Linux build ran through `docker exec lsmkv-m14-arm64 bash -ec` and `docker exec lsmkv-m14-amd64 bash -ec` with the workspace mounted read-only at `/source`. The source was copied to `/tmp/lsmkv` in each container. Ubuntu 24.04 containers used `g++`, `cmake`, `ninja-build`, and `ca-certificates`; ARM64 also installed `clang-18` and `libclang-rt-18-dev`. The emulated x86-64 loop contained only `debug`. Logs were copied to `build/debug/m14-ubuntu-<arch>-<preset>.log` before the two disposable containers were removed.
+
+```bash
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in debug release asan-ubsan tsan; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m14-ctest.log" 2>&1
+done
+```
+
+```sh
+for source in src/db/write_batch.cc src/util/env_mem.cc src/util/env_posix.cc src/wal/log_reader.cc src/wal/log_recovery.cc src/wal/log_writer.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m14-$(basename "$source" .cc).plist"
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror $(git ls-files --others --exclude-standard include src tests | rg '\.(cc|h)$')
+actionlint
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code e689e2a -- src/memtable CMakePresets.json .github/workflows
+git branch --show-current
+git rev-parse HEAD
+```
+
+### Defects found and fixed
+
+The first POSIX build exposed a retry helper that assumed the error sentinel was an integer. `opendir` uses a null pointer, so the helper now accepts its call site's sentinel. The first focused WAL run found an off-by-one fixture. Its value length occupies three varint bytes, giving 18 bytes of logical overhead for that particular Put. The corrected fixture lands at the intended padding offset. The first build of the seeded WAL test tried to create a Slice from a temporary string. The existing deleted constructor caught it. A scoped owner now lasts through append. Review also caught a reopen path that could skip synchronization after a prior truncate succeeded and sync failed. Every recovery reopen now syncs the validated extent. The retry case is tested. The final matrix ran with these fixes.
+
+### Proposed M1.5 order
+
+1. Define DB ownership, directory initialization, durable namespace setup, and a persistent `LOCK`. Keep the lock while the DB holds `000001.log` and through close. Use exclusive create for a new WAL and validated reopen for an existing WAL.
+2. Own a private MemTable during replay. Validate the full single WAL with contiguous sequences and publish DB handles only when replay and any repair succeed.
+3. Under a single writer, validate the batch, fast-path zero operations, reserve a nonempty sequence range, encode the batch, and prepare all MemTable records and skip-list nodes.
+4. Tie each prepared batch to one pinned MemTable and its arena. Validate all insertion constraints and duplicates against both the live table and prepared keys while holding writer serialization. Repeated user keys retain distinct sequences. Either release private allocations on abandonment or keep unreachable arena bytes bounded until teardown.
+5. Append and perform required sync. Failures before WAL I/O discard the preparation and leave the committed watermark intact. Append or sync errors preserve the old watermark, close the write path, and require reopen to discover the actual result.
+6. After the WAL succeeds, link prepared nodes with no allocation or fallible validation and release-store the last sequence. Readers acquire-load that watermark and pin the table. A crash after sync and before acknowledgement may leave a fully replayable batch.
+7. Expose `Put`, `Delete`, `Write`, `Get`, and reopen through DB ownership. Test atomic visibility, deterministic preparation failures, sync failure, and successful recovery before any optimization.
+
+M1.4 is ready for technical review. M1.5 implementation awaits authorization.
+
+## M1.5 · Public database API, prepared writes, and recovery integration
+
+Started on a clean `milestone/m1` at `8a78bb0ddd6f8a3a1a50554b59f612cf9adff913`, the committed M1.4 checkpoint. The approved M0 through M1.3 checkpoints are ancestors. The specification matches M0. The implementation adds the DB and options headers, owns one locked WAL and versioned MemTable, and runs all fallible MemTable preparation before WAL append. Private recovery validates the full M1 stream and restores the sequence before exposing a handle. Existing C++17, sanitizer, dependency, preset, and hosted workflow settings are preserved. The library now declares its CMake Threads dependency.
+
+### Coverage and review
+
+New integration tests exercise directory layouts, creation flags, ownership within and across processes, and ordinary reads and writes with binary and empty values. They cover repeated operations, tombstones, reopen cycles, damaged complete records, incomplete tails, and replay sequence gaps and overlaps. The prepared MemTable test covers the maximum 56-bit sequence, exact duplicate rejection, staged record ownership after the WAL buffer is destroyed, and unchanged arena capacity during publication.
+
+Injected initialization failures cover mkdir, lock, WAL creation, file sync, and both namespace sync steps. Existing Open tests fail WAL open, read, preparation on the second complete batch, truncation, and required sync. A failed preparation leaves the torn tail untouched. A failed sync after successful truncation withholds the DB handle. Write tests inject failures in encoding, pointer bookkeeping, record memory, and node construction, including after earlier entries were prepared. The failure cases check the WAL, committed watermark, prior data, and retry behavior. A complete record left by a failed append or sync is recovered. A partial record follows the normal tail repair rule.
+
+The atomic visibility test parks the writer before preparation, append, and sync, after each of three links, and before watermark publication. At all seven stops, lookups using the captured old sequence return the previous value and miss the new key. A test-only lookup at a future sequence confirms partial physical linkage. A new capture after publication sees the complete new state. The concurrent workload uses seed `0x1a5c37`, four writers, three readers, and 100 rounds per writer. It checks the observed WAL order against each writer's independent input stream, then reopens and checks the final values. Its sequence count is 2,003, including three setup operations.
+
+During review, an empty pre-lock listing was found insufficient to authorize initialization when another opener had already created LOCK. The acquisition now reports exclusive inode creation, and a regression test forces that race. GCC flagged an ambiguous test macro under an unbraced if. Braces resolve the warning. Clang's analyzer could not prove the directory classification output was initialized on a Status success path. Both classifications now start explicitly unclassified. The final analyzer run has zero diagnostics.
+
+### Final test matrix
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | CTest wall time |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | Debug | Apple Clang 21.0.0 | 112 | 0 | 0 | 4.20 s |
+| Native macOS ARM64 | Release | Apple Clang 21.0.0 | 112 | 0 | 0 | 1.93 s |
+| Native macOS ARM64 | ASan/UBSan | Apple Clang 21.0.0 | 112 | 0 | 0 | 9.97 s |
+| Native macOS ARM64 | TSan | Apple Clang 21.0.0 | 112 | 0 | 0 | 28.81 s |
+| Ubuntu 24.04 ARM64 | Debug | GCC 13.3.0 | 112 | 0 | 0 | 1.65 s |
+| Ubuntu 24.04 ARM64 | Release | GCC 13.3.0 | 112 | 0 | 0 | 0.61 s |
+| Ubuntu 24.04 ARM64 | ASan/UBSan | Clang 18.1.3 | 112 | 0 | 0 | 6.64 s |
+| Ubuntu 24.04 ARM64 | TSan | Clang 18.1.3 | 112 | 0 | 0 | 13.08 s |
+| Emulated Ubuntu 24.04 x86-64 | Debug | GCC 13.3.0 | 112 | 0 | 0 | 9.47 s |
+
+The final matrix produced 1,008 successful test executions, including 17 new cases per configuration. The two DB concurrency cases each passed 50 repetitions under TSan on each ARM64 platform, for 200 additional successful executions. The repetition groups took 17.57 s on macOS and 13.70 s on Ubuntu. No sanitizer findings were reported. Clang static analysis produced zero diagnostics across four modified implementation files. Formatting, workflow lint, and Git whitespace checks passed. Native macOS 27.2.1 used CMake 4.3.3 and Ninja 1.13.2. Ubuntu 24.04.5 used CMake 3.28.3 and Ninja 1.11.1.
+
+| Native Debug isolated test | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Write, reopen, and verify 2,000 values of 2,048 bytes each | 0.05 s | 32,407,552 bytes (30.9 MiB) |
+| Four writers, three readers, WAL reference check, and reopen | 0.03 s | 4,292,608 bytes (4.1 MiB) |
+
+The measurements use `/usr/bin/time -l` and include setup and verification. Both workloads use MemEnv for deterministic tests. Neither timing measures disk write throughput. The POSIX subprocess lock test executed on all nine configurations. The separate public usage example created and reopened a real local database. Hosted CI for the uncommitted change, native x86-64, x86-64 sanitizers, other storage volumes, network locks, physical power-loss durability, and actual OS allocation exhaustion remain unverified. The M1.6 acceptance workload and process-crash harness await authorization.
+
+### Verification commands
+
+Native test runs used the following commands. The final rerun followed the directory-classification analyzer cleanup.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH"
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m15-ctest.log" 2>&1
+done
+ctest --preset tsan -j1 -R 'DBTest.(CapturedWatermark|ConcurrentWriters)' --repeat until-fail:50 --output-on-failure > build/tsan/m15-concurrent.log 2>&1
+```
+
+Linux used disposable Ubuntu 24.04 ARM64 and emulated x86-64 containers with two virtual CPUs and 2 GiB RAM each. The checkout was mounted read-only at `/source`. Both installed `ca-certificates cmake ninja-build g++`. ARM64 also installed `clang-18 libclang-rt-18-dev`. The ARM64 loop covered all four presets. The x86-64 loop covered Debug. The build inputs were copied into the containers and verified byte for byte against the workspace after the final runs.
+
+```bash
+# Inside docker exec lsmkv-m15-arm64 bash -ec, or lsmkv-m15-amd64 for Debug
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in debug release asan-ubsan tsan; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m15-ctest.log" 2>&1
+done
+# ARM64 only
+ctest --preset tsan -j1 -R 'DBTest.(CapturedWatermark|ConcurrentWriters)' --repeat until-fail:50 --output-on-failure > build/tsan/m15-concurrent.log 2>&1
+```
+
+For the final Linux rerun, recopied `src/db/db_impl.cc` and ran the build, test, and ARM64 repetition commands against the same configured directories.
+
+```sh
+for source in src/db/db_impl.cc src/memtable/memtable.cc src/util/env_mem.cc src/util/env_posix.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m15-$(basename "$source" .cc).plist"
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror $(git ls-files --modified --others --exclude-standard include src tests | rg '\.(cc|h)$')
+actionlint
+git status
+git branch --show-current
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code HEAD -- CMakePresets.json .github/workflows src/wal
+for test in DBTest.LargeBatchRetainsValuesAcrossReopen DBTest.ConcurrentWritersReadersAndRecoveryMatchExpectedOperations; do
+  /usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter="$test"
+done
+xcrun clang++ -std=c++17 -Wall -Wextra -Wpedantic -Iinclude build/debug/m15-example.cc build/debug/liblsmkv.a -o build/debug/m15-example
+sample=$(mktemp -d /tmp/lsmkv-m15-example.XXXXXX)
+build/debug/m15-example "$sample/db"
+build/debug/m15-example "$sample/db"
+```
+
+The example was extracted from the guide and printed `hello` on both the creation and reopen runs. The temporary database was removed afterward. Logs are under the native preset directories and the Linux copies under `build/debug`.
+
+### Proposed M1.6 order
+
+1. Build a seeded differential reference model for Put, Get, Delete, ordered batches, and repeated reopen. Record each seed and failing operation index.
+2. Run the separate million-operation workload within the machine's resource budget. Record runtime, peak RSS, WAL size, and replay time.
+3. Add a dedicated subprocess harness with deterministic process-crash boundaries. Record acknowledged writes independently of the child.
+4. Check recovery against a prefix of complete batch history, with every acknowledged synced write accounted for. Verify the conservative tail policy and retain reproducible failure traces.
+5. Run the acceptance tests with supported sanitizers, record the evidence and limits, then stop for review before M2. Keep process termination, simulated power loss, and physical device behavior distinct.
+
+## M1.6.1–M1.6.3 · Independent model and differential acceptance
+
+Resumed from the restored worktree on `milestone/m1` at M1.5 `62c8deb940e0bfd485a46805349cacbfa5f14b4d`. Verified the earlier milestone ancestry, the unchanged original specification, and the preserved backup stash. Differential verification used the 71-file source manifest with SHA-256 `377290f173c27a4db29fabb45b2e8464ea792f6a55281e18d8e3880a6ff49ada`.
+
+The independent map/set oracle remains unchanged. Six model tests check binary ordering and ownership, repeated-key batch order, empty values, deletion, and independent sequence accounting. The extracted seeded stream preserves the existing distributions. A fixed-seed test compares the first 4,096 generated operations at two limits. The driver now distinguishes generated API calls, individual mutations, added verification reads, write sync options, and reopen events. It retains workload context in diagnostics for unexpected exceptions, including failures before the database is created. Temporary directory cleanup has explicit ownership and reports errors without throwing.
+
+Fresh verification passed all nine focused tests on each of the nine platform/preset configurations. The ordinary Debug unit and integration suite passed 112 cases on each of macOS ARM64, Ubuntu ARM64, and emulated Ubuntu x86-64. The unfinished crash targets were excluded. The test sources, worker, and DB observer hooks retain their starting hashes. Clang's analyzer reported zero diagnostics for the differential driver and model test translation units. Formatting, workflow lint, and Git whitespace checks passed.
+
+The acceptance report records the fresh Release 100K and million-operation results, per-seed distributions, resource measurements, exact commands, and remaining requirements. The accompanying guide explains the oracle, reproducibility and measurement. Final M1 approval awaits separate review of process-crash acceptance. [Acceptance report](m1-acceptance-report.md) · [Reliability testing guide](m1-reliability-testing-guide.md)
+
+## M1.6.4 · Reliability harness correction and ordinary verification
+
+Preserved the restored M1.5-based worktree, original specification, approved differential evidence, and backup stash. Made draft process-crash registration opt-in with `LSMKV_ENABLE_CRASH_TESTS=OFF` by default. Corrected the draft's cleanup reporting, sync observations, ordering-sensitive expected fixture, and byte-preservation assertions. Documented the private observer contract and cleared the reported compiler warnings. Ordinary integration tests verify sync sequencing, rejected and repaired WAL bytes, and existing captured-watermark behavior. Independent tests cover fixture ownership and observable replay-order changes.
+
+The corrected 74-file source manifest has SHA-256 `51d6c32f51af76bc251832e0148a3d34ca7fe36bbd745ff217225d4314650160`. The earlier million-operation evidence remains tied to its own manifest. The only production source change from that snapshot is a private contract comment. All nine default configurations discovered and passed 126 ordinary tests each, with zero failures or skips and no reported sanitizer findings. Both draft translation units passed compiler-only checks on Apple Clang, Ubuntu GCC, and Ubuntu Clang. Neither crash target was built or run. Process-crash acceptance and final M1 approval remain pending. [Correction record](m1-acceptance-report.md#m164--reliability-harness-corrections)
+
+## M1.6.4 · Process-crash runtime verification
+
+Fresh runs used the corrected 74-file source manifest `51d6c32f51af76bc251832e0148a3d34ca7fe36bbd745ff217225d4314650160`. All 17 existing scenarios passed in Debug, Release, ASan+UBSan, and TSan on macOS ARM64 and Ubuntu ARM64, and in Debug on emulated Ubuntu x86-64. Across 153 executions there were zero failures, skips, or reported sanitizer findings. A separate native Debug cleanup audit passed and verified fixture removal and preservation of an unrelated sentinel. Default builds and CI registration still exclude the opt-in suite. The approved million-operation evidence retains its earlier source identity.
+
+The runs verified preservation of acknowledged writes, absence of partially applied batches, replay ordering, committed sequence, byte preservation on rejected open and repair, and successful append followed by strict reopen. Worker events confirmed actual WAL sync results independently of the request. Physical power-loss durability and runtime coverage of forced cleanup-error paths remain unverified. The process-crash evidence is ready for M1.6.4 technical review. Final M1 approval remains open. [Runtime results and traceability](m1-acceptance-report.md#m164--process-crash-runtime-verification)
+
+## M1.6.5 · Final verification and publication preparation
+
+| Phase | Delivered |
+| --- | --- |
+| M0 | C++17/CMake/Ninja project, pinned test dependencies, build/test presets, sanitizer CI and smoke test. |
+| M1.0 | Checked sequence arithmetic, exclusive single-WAL recovery, prepare-before-I/O publication, ownership and strong-sync contracts. |
+| M1.1 | Borrowed binary Slice, owned Status, bounded encodings and guarded CRC32C acceleration. |
+| M1.2 | Aligned arena ownership, ordered internal keys and checked sequence reservation. |
+| M1.3 | Single-writer skip list, immutable records and versioned MemTable reads with acquire/release publication. |
+| M1.4 | Bounded owning WriteBatch, POSIX and memory Env, WAL encoding, validation and conservative repair. |
+| M1.5 | Exclusive DB Open, RAII ownership, public point operations, staged atomic batches and one committed watermark. |
+| M1.6 | Independent differential oracle, four million-call Release runs, corrected ordinary matrix and opt-in process-crash acceptance. |
+
+The owner-approved strict macOS sync, logical batch limits and conservative tail recovery are reflected in the final architecture and format documentation. Earlier work corrected the competing lock-creation race, hardened decode and preparation failure paths, and strengthened the crash oracle with observed sync results and byte-level assertions. The final phase made documentation changes only. It verified the corrected 74-file build inputs and ran 504 ordinary executions in four fresh native macOS ARM64 builds. All passed without skips or reported sanitizer findings. The separate approved ordinary and process-crash matrices contain 1,287 passing executions across nine configurations. The final README example compiled and recovered both expected values and a deletion on a real local database. The million-operation runs remain attached to the previous 71-file snapshot and used non-sync generated writes.
+
+The §10 M1 gates have evidence. Recommend repository-owner approval and publication after hosted CI on the proposed commit. Forced cleanup failures, exceptional timeout and disconnect, and full fault-model testing remain open for M4. Physical power-loss durability remains unverified. The worktree has no staged changes. Commit, push, merge, and tagging are owner steps. [Final M1 acceptance report](m1-acceptance-report.md)
+
+### Proposed M1 publication checklist
+
+1. Review the complete diff and the untracked source, tests, and documentation listed in the candidate manifest. Verify the 74-file input hash and final publication manifest. Keep local logs, build outputs, temporary database files, and the backup stash out of the commit.
+2. Stage the reviewed files explicitly and run `git diff --cached --check`. Suggested commit message is `test: finalize M1 database reliability acceptance`.
+3. Commit and push `milestone/m1` when approved. Review the published diff and confirm the eight ordinary GitHub Actions jobs pass on that commit.
+4. Review the merge against `main` and confirm the original specification and M0 tag still match. Merge and tag `m1` only after owner approval. Verify the resulting commit, tag and CI status. Keep M2 on its own authorized branch and phase.
+
+### Proposed M2 implementation order
+
+The M2 acceptance gates are reopen persistence after flush, successful verification by `sst_dump`, and differential testing with Reopen. The following order follows §§4.5, 4.6, 4.7, 4.9, and 10. [M2 specification](../PROJECT_A_LSM_KV_SPEC.md#10-milestones-acceptance-criteria-per-milestone)
+
+1. **Set the byte-format contracts and build the block layer.** Pin the restart-entry, restart-array, trailer checksum, compression type, separator, and BlockHandle encodings. Pin the 48-byte footer, magic, padding and absent-filter representation before writing files. M2 needs the table format and a filter-slot decision. Bloom work is scheduled for M3. Implement `BlockBuilder` and `Block` with bounded canonical decoding and seek support. Test exact bytes, round trips, restart seeks, malformed offsets, checksum failures, and truncated trailers.
+2. **Build and verify standalone SSTables.** Implement `TableBuilder`, `Table`, indexed point reads and internal table traversal over sorted internal keys. Keep versions and tombstones. Validate file extents, non-overlapping regions and separator ordering. Implement `sst_dump` using the verified format reader. Test size boundaries, corruption, cross-block seeks, sorted inputs, and command exit status before the DB depends on table reads.
+3. **Build metadata and durable file installation independently.** Define tagged `VersionEdit` entries and immutable Version ownership for live L0 files, file ranges, WAL number, next file number, and last sequence. Use the WAL framing for MANIFEST. Verify sync of new data files and directory entries before metadata can reference them. Publish a new MANIFEST before atomically installing CURRENT through a synced temporary file, rename, and directory sync. Test truncated edits, invalid metadata, missing referenced files, and each write, sync, and rename failure. Preserve previous viable roots until the replacement is durable.
+4. **Introduce recovery and read integration.** Prefer CURRENT/MANIFEST for M2 and recognize only the exact M1 layout for migration. Preserve the legacy WAL and sequence while installing initial metadata, with file numbers advanced past referenced files. Replay required WALs with explicit sequence rules for covered and live records. Resolve reads across active MemTable, immutable MemTable and overlapping L0 newest-first while honoring the captured sequence and tombstones. Introduce lifetime pins for tables, Versions, and files before racing readers with installs. Test migration, repeated reopen, read precedence, tombstone retention, and failed metadata publication.
+5. **Add flush, WAL rotation, and backpressure.** On threshold, arrange a durably named replacement WAL and active MemTable, freeze the old table, and let a single background worker write all frozen versions to L0. Define how old and new WALs are discoverable during rotation before acknowledging writes against the new log. Publish a durable VersionEdit for the output and replay boundary before releasing the immutable table or retiring its covered WAL. Protect readers that still pin prior state. Stall writers when a second table fills while one immutable table is pending. Test sync and write failures at every publication boundary, reopen across rotation, stalled writer wakeup, shutdown, and deferred deletion.
+6. **Run M2 acceptance.** Verify database state after flush and reopen, use `sst_dump` to verify the persisted SSTables, and extend the independent differential stream to exercise flush and Reopen with data split across live and persisted sources. Include corruption, regression, sanitizer, and memory-budget evidence. Compaction and public snapshots remain later milestones.
+
+M2 must evolve the M1 single-file namespace check, mandatory replay from sequence one, one-table lifetime, and never-retire-WAL assumptions. It should retain prepared non-failing publication, one captured read watermark, conservative corruption treatment, exclusive ownership, and the existing sync policy. The precise multi-WAL replay and CURRENT installation rules need design review before implementation.

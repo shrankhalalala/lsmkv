@@ -3,7 +3,9 @@ project(lsmkv LANGUAGES CXX)
 
 include(CTest)
 include(FetchContent)
+find_package(Threads REQUIRED)
 
+option(LSMKV_ENABLE_CRASH_TESTS "Build and register opt-in process-crash tests" OFF)
 option(LSMKV_BUILD_BENCHMARKS "Build Google Benchmark support" OFF)
 option(LSMKV_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(LSMKV_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
@@ -17,11 +19,32 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
-# The public include target is header-only until the first engine sources land.
-add_library(lsmkv INTERFACE)
+add_library(lsmkv STATIC
+  src/db/db_impl.cc
+  src/db/internal_key.cc
+  src/db/write_batch.cc
+  src/memtable/memtable.cc
+  src/util/arena.cc
+  src/util/coding.cc
+  src/util/crc32c.cc
+  src/util/env_mem.cc
+  src/util/env_posix.cc
+  src/util/status.cc
+  src/wal/log_reader.cc
+  src/wal/log_recovery.cc
+  src/wal/log_writer.cc
+)
+set_target_properties(lsmkv PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
 add_library(lsmkv::lsmkv ALIAS lsmkv)
-target_compile_features(lsmkv INTERFACE cxx_std_17)
-target_include_directories(lsmkv INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_features(lsmkv PUBLIC cxx_std_17)
+target_include_directories(lsmkv
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
 
 # Link privately from project-owned compiled targets to keep these flags local.
 add_library(lsmkv_build_options INTERFACE)
@@ -53,6 +76,8 @@ if(lsmkv_sanitizers)
   )
   target_link_options(lsmkv_build_options INTERFACE "${lsmkv_sanitize_flag}")
 endif()
+
+target_link_libraries(lsmkv PRIVATE lsmkv_build_options Threads::Threads)
 
 if(BUILD_TESTING)
   set(BUILD_GMOCK OFF)

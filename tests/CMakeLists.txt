@@ -1,10 +1,73 @@
-add_executable(lsmkv_smoke_test unit/smoke_test.cc)
-target_link_libraries(lsmkv_smoke_test PRIVATE lsmkv::lsmkv lsmkv_build_options GTest::gtest_main)
-set_target_properties(lsmkv_smoke_test PROPERTIES
+add_executable(lsmkv_unit_tests
+  integration/db_test.cc
+  unit/arena_test.cc
+  unit/coding_test.cc
+  unit/crc32c_test.cc
+  unit/env_test.cc
+  unit/internal_key_test.cc
+  unit/log_reader_test.cc
+  unit/log_recovery_test.cc
+  unit/log_writer_test.cc
+  unit/memtable_test.cc
+  unit/skiplist_test.cc
+  unit/slice_test.cc
+  unit/smoke_test.cc
+  unit/status_test.cc
+  unit/temp_directory_test.cc
+  unit/write_batch_test.cc
+)
+target_include_directories(lsmkv_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(lsmkv_unit_tests PRIVATE lsmkv::lsmkv lsmkv_build_options GTest::gtest_main Threads::Threads)
+set_target_properties(lsmkv_unit_tests PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED YES
   CXX_EXTENSIONS NO
 )
 
+add_executable(lsmkv_lock_probe unit/lock_probe.cc)
+target_link_libraries(lsmkv_lock_probe PRIVATE lsmkv::lsmkv lsmkv_build_options)
+set_target_properties(lsmkv_lock_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+add_dependencies(lsmkv_unit_tests lsmkv_lock_probe)
+target_compile_definitions(lsmkv_unit_tests PRIVATE LSMKV_LOCK_PROBE="$<TARGET_FILE:lsmkv_lock_probe>")
+
 include(GoogleTest)
-gtest_discover_tests(lsmkv_smoke_test DISCOVERY_MODE PRE_TEST)
+gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
+  TEST_FILTER "-DB*" PROPERTIES LABELS unit)
+gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
+  TEST_FILTER "DB*" PROPERTIES LABELS integration)
+
+add_executable(lsmkv_differential fuzz/db_differential_test.cc)
+target_include_directories(lsmkv_differential PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(lsmkv_differential PRIVATE lsmkv::lsmkv lsmkv_build_options)
+set_target_properties(lsmkv_differential PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+
+if(LSMKV_ENABLE_CRASH_TESTS)
+  add_executable(lsmkv_crash_worker crash/crash_worker.cc)
+  add_executable(lsmkv_crash_tests crash/crash_recovery_test.cc)
+  foreach(target IN ITEMS lsmkv_crash_worker lsmkv_crash_tests)
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(${target} PRIVATE lsmkv::lsmkv lsmkv_build_options)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+  endforeach()
+  target_link_libraries(lsmkv_crash_tests PRIVATE GTest::gtest_main Threads::Threads)
+  add_dependencies(lsmkv_crash_tests lsmkv_crash_worker)
+  target_compile_definitions(lsmkv_crash_tests PRIVATE LSMKV_CRASH_WORKER="$<TARGET_FILE:lsmkv_crash_worker>")
+  gtest_discover_tests(lsmkv_crash_tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS crash TIMEOUT 45)
+endif()
+
+add_executable(lsmkv_reference_model_tests fuzz/reference_model_test.cc)
+target_link_libraries(lsmkv_reference_model_tests PRIVATE lsmkv_build_options GTest::gtest_main)
+set_target_properties(lsmkv_reference_model_tests PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
+gtest_discover_tests(lsmkv_reference_model_tests DISCOVERY_MODE PRE_TEST
+  PROPERTIES LABELS reference)
+
+foreach(seed IN ITEMS 1103 84589)
+  add_test(NAME Differential_tier10k_${seed}
+    COMMAND lsmkv_differential --tier 10k --seed ${seed})
+  set_tests_properties(Differential_tier10k_${seed} PROPERTIES LABELS fuzz TIMEOUT 60)
+endforeach()
