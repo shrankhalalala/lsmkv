@@ -15,8 +15,10 @@ struct DBHooks {
     kBeforePrepare,
     kBeforeAppend,
     kBeforeSync,
+    kAfterSync,
     kLinked,
-    kBeforeCommit
+    kBeforeCommit,
+    kAfterCommit
   };
   using Observe = void (*)(void*, Stage, std::size_t) noexcept;
   void* context = nullptr;
@@ -52,7 +54,11 @@ class DBImpl {
   DBHooks hooks_{};
 };
 
-// Internal instrumentation. Install hooks while the DB is quiescent.
+// Internal instrumentation. Public Open does not install hooks. Install or
+// replace hooks only while the DB is quiescent. The borrowed context must
+// outlive every callback and must not be mutated concurrently without its
+// own synchronization. Observers are synchronous and noexcept, and run
+// under the writer mutex. Callbacks must not re-enter the write path.
 struct DBTestAccess {
   static Status Open(const Options& options, const std::string& path,
                      std::unique_ptr<DB>* db, const DBHooks* hooks = nullptr);

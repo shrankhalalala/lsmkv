@@ -20,9 +20,9 @@ flowchart TD
     V -->|Live file sets| D
 ```
 
-The target read path resolves the newest version visible at the read sequence. Flush keeps all versions. Compaction will use the oldest live snapshot and level overlap checks to decide which versions and tombstones to drop. The M1 writer finishes the WAL append and any required sync before adding all MemTable entries and publishing one committed sequence. Readers capture that sequence with acquire semantics and keep the underlying memory pinned. A failed append or sync closes the write path until recovery.
+The target read path resolves the newest version visible at the read sequence. Flush keeps all versions. Compaction will use the oldest live snapshot and level overlap checks to decide which versions and tombstones to drop. The M1 writer finishes the WAL append and any required sync before adding all MemTable entries and publishing one committed sequence. Readers capture that sequence with acquire semantics and rely on the DB handle retaining its one MemTable until all calls finish. A failed append or sync closes the write path until recovery.
 
-M1 holds an exclusive database-directory lock and replay a single WAL before serving reads. Flush, MANIFEST, and snapshot support arrive in later phases. See the [design decisions](design.md) for recovery and durability contracts.
+M1 holds an exclusive database-directory lock and replays a single WAL before serving reads. Flush, MANIFEST, and snapshot support arrive in later phases. See the [design decisions](design.md) for recovery and durability contracts.
 
 ## M1.2 building blocks
 
@@ -94,3 +94,11 @@ flowchart TD
 ```
 
 Any failing step returns before publishing the handle. Successful complete batch decoding borrows bytes only during the recovery callback. Preparation copies them into the private table before return. Replaying an existing database costs a full WAL scan and retains all recovered versions. The WAL and arena grow until later milestones add managed persistence.
+
+## Synchronization and failure boundaries
+
+Open synchronizes the WAL and namespace on initialization. On existing databases it re-establishes the namespace barriers before replay, then synchronizes the verified WAL before publishing the handle. Linux uses `fdatasync` for WAL data and `fsync` for directories. macOS requires `F_FULLFSYNC` for the WAL and directories in the implemented strong-sync path. A filesystem that cannot provide the required barrier causes the operation to fail. See the approved policy and the narrower platform evidence. [Design decisions](design.md#4-durability-and-effective-sync)
+
+`sync=true` requires successful WAL sync before a write returns OK. An append or required-sync error leaves the committed watermark unchanged and disables subsequent writes on that handle. Reads can continue at the last committed sequence. A complete record from a failed call may replay after reopen. A healthy empty batch consumes no sequence and performs no I/O.
+
+Repair is limited to a structurally incomplete EOF suffix and uses the end of the last fully validated logical batch. Paranoid mode rejects incomplete tails. Both modes reject complete corruption and ambiguous framing. A read-only rejection preserves WAL bytes. Failures after successful truncation can leave the repaired length in place while withholding the DB handle. [File formats](file_formats.md#m1-physical-wal)

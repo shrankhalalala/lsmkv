@@ -48,39 +48,7 @@ The concurrent workload releases readers and writers together, waits for readers
 
 ## Minimal usage
 
-Compile this example against the public headers and the `lsmkv::lsmkv` target. Pass a dedicated directory the process can create or reopen. The example's initial batch overwrites both sample keys on each invocation.
-
-```cpp
-#include <iostream>
-#include <memory>
-#include <string>
-
-#include "lsmkv/db.h"
-
-int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::cerr << "usage: example DATABASE_DIRECTORY\n";
-    return 2;
-  }
-  auto checked = [](const lsmkv::Status& status) {
-    if (status.ok()) return true;
-    std::cerr << status.ToString() << '\n';
-    return false;
-  };
-  std::unique_ptr<lsmkv::DB> db;
-  if (!checked(lsmkv::DB::Open({}, argv[1], &db))) return 1;
-
-  lsmkv::WriteBatch batch;
-  batch.Put(lsmkv::Slice("greeting"), lsmkv::Slice("hello"));
-  batch.Put(lsmkv::Slice("counter"), lsmkv::Slice("1"));
-  if (!checked(db->Write({true}, &batch))) return 1;
-
-  std::string value;
-  if (!checked(db->Get({}, lsmkv::Slice("greeting"), &value))) return 1;
-  std::cout << value << '\n';
-  if (!checked(db->Delete({true}, lsmkv::Slice("counter")))) return 1;
-}
-```
+The canonical example demonstrates the complete public lifecycle, including RAII destruction, reopen without creation, and verification of recovered values and a deletion. [Public API example](../README.md#public-api-example) · [Recorded build and execution](m1-acceptance-report.md#public-api-example-verification)
 
 ## Interview questions and answers
 

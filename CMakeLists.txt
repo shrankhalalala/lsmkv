@@ -5,6 +5,7 @@ include(CTest)
 include(FetchContent)
 find_package(Threads REQUIRED)
 
+option(LSMKV_ENABLE_CRASH_TESTS "Build and register opt-in process-crash tests" OFF)
 option(LSMKV_BUILD_BENCHMARKS "Build Google Benchmark support" OFF)
 option(LSMKV_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(LSMKV_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)

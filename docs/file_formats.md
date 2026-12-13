@@ -33,7 +33,7 @@ A seek boundary uses type 1 and allows sequence zero. The boundary at zero sorts
 
 The entry is `canonical varint32 internal_key_length | internal_key_bytes | canonical varint32 value_length | value_bytes`. A record contains exactly these fields. The stored key length includes the eight-byte trailer and is 8 through 65,544. Value length is 0 through 67,108,864. Deletions require zero value length, while an empty value on a put is valid. For key `61` at sequence 1 with value `78`, the record is `09 61 01 01 00 00 00 00 00 00 01 78`.
 
-Decode from a bounded record Slice. Truncation, excess bytes, noncanonical or oversized lengths, invalid trailers, and nonempty deletion values return Corruption and preserve the output. The skip list compares a previously validated internal-key subspan and retains the bounded full record for value access. Node metadata and alignment gaps are outside the entry layout. This encoding lives in RAM in M1.3.
+Decode from a bounded record Slice. Truncation, excess bytes, noncanonical or oversized lengths, invalid trailers, and nonempty deletion values return Corruption and preserve the output. The skip list compares a previously validated internal-key subspan and retains the bounded full record for value access. Node metadata and alignment gaps are outside the entry layout. This encoding is RAM-only. Arena-owned records and aligned skip-list nodes stay alive until table teardown. Each node holds the full record and its validated internal-key subspan, plus 12 atomic links outside the record encoding.
 
 ## M1 logical WriteBatch
 
@@ -79,7 +79,7 @@ database_directory/
     000001.log
 ```
 
-The persistent regular `LOCK` file names the inode used for advisory ownership. There is no encoded lock payload. The sole WAL contains every batch since sequence one. A verified empty directory can initialize when creation is enabled. A pre-existing LOCK-only directory, a log without LOCK, and unexpected entries fail closed. CURRENT and MANIFEST names identify an unsupported format. A failed creation can leave filesystem entries in place. A later open of the complete layout re-establishes namespace synchronization and validates the WAL before use.
+The persistent regular `LOCK` file names the inode used for advisory ownership. There is no encoded lock payload. The sole WAL contains every batch since sequence one. A verified empty directory can initialize when creation is enabled. A pre-existing LOCK-only directory, a log without LOCK, and unexpected entries fail closed. `CURRENT` and names beginning with `MANIFEST-` identify an unsupported format. A failed creation can leave filesystem entries in place. A later open of the complete layout re-establishes namespace synchronization and validates the WAL before use. A failed reopen after successful tail truncation may leave the shorter WAL on disk. The next successful open validates and synchronizes its extent before accepting appends.
 
 ## Later format work
 

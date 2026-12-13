@@ -167,12 +167,14 @@ Status DBImpl::Write(const WriteOptions& options, const WriteBatch& batch) {
     Observe(DBHooks::Stage::kBeforeSync);
     status = wal_->Sync();
     if (!status.ok()) return status;
+    Observe(DBHooks::Stage::kAfterSync);
   }
 
   table_.PublishPreparedBatch(staged, hooks_.observe ? ObserveLink : nullptr,
                               this);
   Observe(DBHooks::Stage::kBeforeCommit);
   committed_.store(range.last, std::memory_order_release);
+  Observe(DBHooks::Stage::kAfterCommit);
   write_failed_ = false;
   return Status::OK();
 }

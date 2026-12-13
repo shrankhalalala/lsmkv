@@ -78,8 +78,11 @@ class FailingFile final : public WritableFile {
   }
 
   Status Sync() override {
+    ++sync_calls;
     if (fail_sync) return Status::IOError("injected sync");
-    return file_->Sync();
+    auto status = file_->Sync();
+    if (status.ok()) ++successful_syncs;
+    return status;
   }
 
   Status Truncate(std::uint64_t size) override {
@@ -95,6 +98,8 @@ class FailingFile final : public WritableFile {
 
   int fail_append_call = -1;
   int append_calls = 0;
+  unsigned sync_calls = 0;
+  unsigned successful_syncs = 0;
   std::size_t prefix = 0;
   bool fail_reads = false;
   bool fail_sync = false;

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "../support/read_fixture.h"
 #include "../unit/wal_test_support.h"
 #include "db/db_impl.h"
 #include "util/posix_io.h"
@@ -134,6 +135,12 @@ class DBTest : public ::testing::Test {
     std::string actual = "sentinel";
     EXPECT_TRUE(db->Get({}, key, &actual).IsNotFound());
     EXPECT_EQ(actual, "sentinel");
+  }
+
+  void ReadWal(std::string& output) {
+    const auto status =
+        test::ReadFixtureBytes(env, "/db/000001.log", 4096, output);
+    ASSERT_TRUE(status.ok()) << status.ToString();
   }
 
   void AppendRaw(Slice bytes) {
@@ -292,6 +299,37 @@ TEST_F(DBTest, BatchesPreserveOrderingAndEmptyBatchDoesNoIo) {
   EXPECT_EQ(DBTestAccess::Committed(*db), 7U);
 }
 
+TEST_F(DBTest, WriteAcknowledgmentRequiresTheRequestedWalSync) {
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_EQ(env.file->sync_calls, 1U);  // Creation syncs the empty WAL.
+  ASSERT_EQ(env.file->successful_syncs, 1U);
+
+  ASSERT_TRUE(db->Put({}, Slice("async"), Slice("value")).ok());
+  EXPECT_EQ(env.file->sync_calls, 1U);
+  EXPECT_EQ(env.file->successful_syncs, 1U);
+
+  ASSERT_TRUE(db->Put({true}, Slice("synced"), Slice("value")).ok());
+  EXPECT_EQ(env.file->sync_calls, 2U);
+  EXPECT_EQ(env.file->successful_syncs, 2U);
+  ASSERT_EQ(DBTestAccess::Committed(*db), 2U);
+
+  env.file->fail_sync = true;
+  EXPECT_TRUE(db->Put({true}, Slice("uncertain"), Slice("value")).IsIOError());
+  EXPECT_EQ(env.file->sync_calls, 3U);
+  EXPECT_EQ(env.file->successful_syncs, 2U);
+  EXPECT_EQ(DBTestAccess::Committed(*db), 2U);
+  ExpectMissing(Slice("uncertain"));
+
+  db.reset();
+  ASSERT_NO_FATAL_FAILURE(Open());
+  EXPECT_EQ(env.file->sync_calls, 1U);  // A separately opened recovery handle.
+  EXPECT_EQ(env.file->successful_syncs, 1U);
+  ExpectValue(Slice("async"), Slice("value"));
+  ExpectValue(Slice("synced"), Slice("value"));
+  ExpectValue(Slice("uncertain"), Slice("value"));
+  EXPECT_EQ(DBTestAccess::Committed(*db), 3U);
+}
+
 TEST_F(DBTest, RejectsLatchedAndOversizedInputWithoutSideEffects) {
   ASSERT_NO_FATAL_FAILURE(Open());
   std::string key(kMaxUserKeySize + 1, 'x');
@@ -387,21 +425,28 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
   ASSERT_NO_FATAL_FAILURE(Open());
   ASSERT_NO_FATAL_FAILURE(Put("key", "valid"));
   ASSERT_NO_FATAL_FAILURE(Put("second", "also valid"));
-  const auto valid = Extent();
+  std::string valid;
+  ASSERT_NO_FATAL_FAILURE(ReadWal(valid));
   db.reset();
   AppendRaw(Slice("abc", 3));
-  const auto torn = Extent();
+  std::string torn;
+  ASSERT_NO_FATAL_FAILURE(ReadWal(torn));
+  ASSERT_EQ(torn, valid + "abc");
+  std::string actual;
   auto options = env.Config();
   options.paranoid_checks = true;
   EXPECT_TRUE(DB::Open(options, "/db", &db).IsCorruption());
-  EXPECT_EQ(Extent(), torn);
+  EXPECT_EQ(db, nullptr);
+  ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+  EXPECT_EQ(actual, torn);
   options.paranoid_checks = false;
   for (const auto fault :
        {FaultEnv::Fault::kRead, FaultEnv::Fault::kTruncate}) {
     env.fault = fault;
     EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
     EXPECT_EQ(db, nullptr);
-    EXPECT_EQ(Extent(), torn);
+    ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+    EXPECT_EQ(actual, torn);
   }
   env.fault = FaultEnv::Fault::kNone;
   DBHooks hooks;
@@ -415,16 +460,21 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
   EXPECT_TRUE(
       DBTestAccess::Open(options, "/db", &db, &hooks).IsResourceExhausted());
   EXPECT_EQ(db, nullptr);
-  EXPECT_EQ(Extent(), torn);
+  ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+  EXPECT_EQ(actual, torn);
   env.fault = FaultEnv::Fault::kFileSync;
   EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
   EXPECT_EQ(db, nullptr);
-  EXPECT_EQ(Extent(), valid);
+  ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+  EXPECT_EQ(actual, valid);
   env.fault = FaultEnv::Fault::kOpenWal;
   EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
-  EXPECT_EQ(Extent(), valid);
+  ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+  EXPECT_EQ(actual, valid);
   env.fault = FaultEnv::Fault::kNone;
   ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
+  EXPECT_EQ(actual, valid);
   ExpectValue(Slice("key"), Slice("valid"));
   ASSERT_NO_FATAL_FAILURE(Put("new", "after repair"));
   db.reset();
@@ -432,8 +482,33 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
   ExpectValue(Slice("new"), Slice("after repair"));
 }
 
+TEST_F(DBTest, NormalRepairPreservesExactValidPrefix) {
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_NO_FATAL_FAILURE(Put("key", "valid"));
+  std::string prefix;
+  ASSERT_NO_FATAL_FAILURE(ReadWal(prefix));
+  db.reset();
+  AppendRaw(Slice("abc", 3));
+
+  ASSERT_NO_FATAL_FAILURE(Open());
+  std::string after;
+  ASSERT_NO_FATAL_FAILURE(ReadWal(after));
+  EXPECT_EQ(after, prefix);
+  EXPECT_EQ(DBTestAccess::Committed(*db), 1U);
+  ExpectValue(Slice("key"), Slice("valid"));
+  ASSERT_TRUE(db->Put({true}, Slice("next"), Slice("appended")).ok());
+  db.reset();
+
+  auto options = env.Config();
+  options.paranoid_checks = true;
+  ASSERT_TRUE(DB::Open(options, "/db", &db).ok());
+  ExpectValue(Slice("key"), Slice("valid"));
+  ExpectValue(Slice("next"), Slice("appended"));
+  EXPECT_EQ(DBTestAccess::Committed(*db), 2U);
+}
+
 TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
-  for (int mode = 0; mode < 4; ++mode) {
+  for (int mode = 0; mode < 5; ++mode) {
     SCOPED_TRACE(mode);
     FaultEnv env;
     std::unique_ptr<DB> db;
@@ -445,10 +520,19 @@ TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
                     ->NewWritableFile("/db/000001.log",
                                       WriteMode::kAppendExisting, file)
                     .ok());
-    if (mode == 0) {
+    if (mode == 0 || mode == 4) {
       auto header = wal::MakeHeader(wal::RecordType::kFull, Slice("x"));
       ASSERT_TRUE(file->Append(Slice(header.data(), header.size())).ok());
       ASSERT_TRUE(file->Append(Slice("y")).ok());
+      if (mode == 4) {
+        const auto valid_after =
+            test::BatchBytes(3, Slice("valid-after-corruption"));
+        const auto following =
+            wal::MakeHeader(wal::RecordType::kFull, Slice(valid_after));
+        ASSERT_TRUE(
+            file->Append(Slice(following.data(), following.size())).ok());
+        ASSERT_TRUE(file->Append(Slice(valid_after)).ok());
+      }
     } else {
       std::unique_ptr<wal::LogWriter> writer;
       ASSERT_TRUE(wal::LogWriter::OpenExisting(std::move(file), writer).ok());
@@ -462,8 +546,19 @@ TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
     file.reset();
     ASSERT_TRUE(DB::Open(env.Config(), "/other", &db).ok());
     const auto* old = db.get();
-    EXPECT_TRUE(DB::Open(env.Config(), "/db", &db).IsCorruption());
-    EXPECT_EQ(db.get(), old);
+    std::string invalid_wal;
+    ASSERT_TRUE(
+        test::ReadFixtureBytes(env, "/db/000001.log", 4096, invalid_wal).ok());
+    for (const bool paranoid : {false, true}) {
+      auto options = env.Config();
+      options.paranoid_checks = paranoid;
+      EXPECT_TRUE(DB::Open(options, "/db", &db).IsCorruption());
+      EXPECT_EQ(db.get(), old);
+      std::string after;
+      ASSERT_TRUE(
+          test::ReadFixtureBytes(env, "/db/000001.log", 4096, after).ok());
+      EXPECT_EQ(after, invalid_wal);
+    }
     std::unique_ptr<FileLock> available;
     EXPECT_TRUE(env.LockFile("/db/LOCK", available, nullptr).ok());
   }
@@ -550,6 +645,9 @@ struct PublicationGate {
     auto& gate = *static_cast<PublicationGate*>(context);
     unsigned phase = 0;
     switch (stage) {
+      case DBHooks::Stage::kAfterSync:
+      case DBHooks::Stage::kAfterCommit:
+        return;
       case DBHooks::Stage::kBeforePrepare:
         phase = 1;
         break;
