@@ -1,6 +1,6 @@
 # Binary file formats
 
-M1.1 implements the coding and checksum primitives below. M1.2 implements the internal-key format. The repository has no database files yet. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
+M1.1 implements the coding and checksum primitives below. M1.2 implements the internal-key format. M1.4 implements the batch and WAL formats below. The DB directory lifecycle is deferred to M1.5. The [project specification](../PROJECT_A_LSM_KV_SPEC.md) remains the reference for higher-level formats.
 
 ## Implemented primitives
 
@@ -13,7 +13,7 @@ M1.1 implements the coding and checksum primitives below. M1.2 implements the in
 
 Varint32 has at most five bytes. The fifth payload is at most `0x0F`. Varint64 has at most ten bytes. The tenth payload is at most `0x01`. The final byte must clear the continuation bit. A multi-byte encoding with a zero terminal payload is noncanonical and is rejected. Decoders require the full field and leave both cursor and output unchanged on truncation, overflow, noncanonical encodings, or a length above the caller's limit. On success they consume that field and preserve trailing bytes. A decoded Slice borrows the original byte storage.
 
-CRC32C uses the Castagnoli polynomial `0x1EDC6F41` (reflected `0x82F63B78`). Initialize the register to all ones with reflected input and XOR the state with all ones on return. An empty input has checksum zero. Incremental extension accepts an already finalized checksum. The planned stored checksum mask rotates the finalized value right by 15 and adds `0xA282EAD8` modulo 2³². Unmask subtracts that constant and rotates left by 15. Record readers will decode the stored checksum as fixed little-endian before comparing.
+CRC32C uses the Castagnoli polynomial `0x1EDC6F41` (reflected `0x82F63B78`). Initialize the register to all ones with reflected input and XOR the state with all ones on return. An empty input has checksum zero. Incremental extension accepts an already finalized checksum. The stored checksum mask rotates the finalized value right by 15 and adds `0xA282EAD8` modulo 2³². Unmask subtracts that constant and rotates left by 15. The WAL reader decodes the stored checksum as fixed little-endian before comparing.
 
 ## Internal keys
 
@@ -35,13 +35,41 @@ The entry is `canonical varint32 internal_key_length | internal_key_bytes | cano
 
 Decode from a bounded record Slice. Truncation, excess bytes, noncanonical or oversized lengths, invalid trailers, and nonempty deletion values return Corruption and preserve the output. The skip list compares a previously validated internal-key subspan and retains the bounded full record for value access. Node metadata and alignment gaps are outside the entry layout. This encoding lives in RAM in M1.3.
 
-## Planned M1 directory and WAL
+## M1 logical WriteBatch
 
-M1 uses `LOCK` and `000001.log` until M2 adds CURRENT/MANIFEST. Each 32 KiB physical block contains fragments with a seven-byte header. Header offsets are 0–3 for masked CRC32C of type byte plus payload, 4–5 for the little-endian payload length, and 6 for type. The planned type values are 1 (FULL), 2 (FIRST), 3 (MIDDLE), and 4 (LAST). Fill any block remainder smaller than seven bytes with zeros. With exactly seven bytes left and a new nonempty record, emit a zero-payload FIRST to occupy the rest of the block and continue at the next block. Other zero-length physical fragments are invalid for this batch format. A fragment length cannot exceed the bytes available in its physical block.
+| Offset | Field |
+| --- | --- |
+| 0–7 | First sequence, fixed64 little-endian |
+| 8–11 | Positive operation count, fixed32 little-endian |
+| 12 onward | Ordered operations until the declared count and payload are both exhausted |
 
-A logical batch will begin with fixed64 first sequence at offset 0 and fixed32 positive entry count at offset 8. Entries begin at offset 12 and carry a type byte, a Varint32-length-prefixed binary key, and a Varint32-length-prefixed binary value for a put. Deletions use type 0 and put uses type 1. Planned limits are 128 MiB per logical batch, 1,048,576 entries, 64 KiB per key, and 64 MiB per value. Every record must decode exactly to its declared count and exhaust its payload. The complete batch must validate before replay mutates the recovery MemTable. The framing layer's empty-record test in §8 is separate from the DB batch contract, which requires a positive count.
+Each operation has one type byte followed by the key as canonical Varint32 length and raw bytes. Type 0 (Delete) ends after the key. Type 1 (Put) adds canonical Varint32 value length and raw bytes. Empty keys and empty Put values are legal. Repeated keys retain their original operation order. The implicit sequence of operation i is first sequence plus i (zero-based). The first and last sequences must both lie in `[1, 0xFFFFFFFFFFFFFF]`.
 
-Recovery tracks the end of the last validated logical record, including all its fragments. Normal mode can truncate an EOF-incomplete append to that offset and resume at the correct block position after repair. Paranoid mode reports the incomplete tail. Both modes reject complete damaged fragments, including checksum mismatches at EOF. See [the recovery decision](design.md#2-single-wal-recovery-before-manifest).
+Limits include 65,536 key bytes, 67,108,864 value bytes, 1,048,576 operations, and 134,217,728 logical bytes including the 12-byte header. An unassigned empty batch produces no WAL record. Put of key `61` with empty value at sequence 1 is `01 00 00 00 00 00 00 00 01 00 00 00 01 01 61 00`.
+
+## M1 physical WAL
+
+M1.5 will use `LOCK` and `000001.log`. The generic format uses 32,768-byte physical blocks. The last block may be short.
+
+| Header offset | Size | Field |
+| --- | ---: | --- |
+| 0 | 4 | Masked CRC32C of type byte and payload, fixed32 little-endian |
+| 4 | 2 | Fragment payload length, fixed16 little-endian |
+| 6 | 1 | FULL = 1, FIRST = 2, MIDDLE = 3, LAST = 4 |
+
+The payload follows the seven-byte header and fits in the current block. Zero to six trailing bytes are zero-filled when the writer needs the next block. A new nonempty record starting with exactly seven bytes free uses a zero-length FIRST there, then continues in the next block. An empty generic record uses FULL with length zero. Empty MIDDLE and LAST are invalid. Batch recovery also rejects the empty FULL payload because it has no batch header.
+
+| At an empty block | Physical representation |
+| --- | --- |
+| 32,761 payload bytes | One FULL, fills the block |
+| 32,762 payload bytes | FIRST with 32,761 bytes, LAST with 1 byte |
+| 65,523 payload bytes | FIRST and MIDDLE with 32,761 bytes each, LAST with 1 byte |
+
+For payload `61 00 FF` and FULL type, the complete fragment is `56 61 BE 59 03 00 01 61 00 FF`. An empty FULL has header `05 2B 28 43 00 00 01`. A header-only FIRST has header `64 51 D0 E9 00 00 02`.
+
+Idle accepts FULL or FIRST. Collecting accepts MIDDLE or LAST. Only FULL and LAST complete a logical record. Scan results retain the logical start, end, and final physical-fragment offset. A checksummed fragment is still subject to placement, type, transition, and logical-size checks. A complete logical record is still subject to batch and sequence validation during replay.
+
+Normal recovery may remove only a structurally incomplete final suffix. It truncates to the end of the last complete, validated batch or zero when there is none. Complete zero padding at clean EOF may remain and contributes to the append offset. A partial zero-padding suffix is an incomplete tail. Paranoid mode rejects all incomplete tails. Both modes reject impossible headers, nonzero padding, invalid transitions, complete checksum failures, invalid logical batches, and discontinuous sequences. See the [recovery decision](design.md#2-single-wal-recovery-before-manifest).
 
 ## Later format work
 

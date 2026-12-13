@@ -19,11 +19,17 @@ endif()
 
 add_library(lsmkv STATIC
   src/db/internal_key.cc
+  src/db/write_batch.cc
   src/memtable/memtable.cc
   src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc
+  src/util/env_mem.cc
+  src/util/env_posix.cc
   src/util/status.cc
+  src/wal/log_reader.cc
+  src/wal/log_recovery.cc
+  src/wal/log_writer.cc
 )
 set_target_properties(lsmkv PROPERTIES
   CXX_STANDARD 17

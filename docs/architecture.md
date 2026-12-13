@@ -1,6 +1,6 @@
 # Architecture
 
-This diagram shows the target design from [the specification](../PROJECT_A_LSM_KV_SPEC.md). The static library provides the foundational utilities, a block arena, validated internal keys, a concurrent skip list, and a versioned MemTable. The remaining M1 work will add the in-memory read path and WAL recovery.
+This diagram shows the target design from [the specification](../PROJECT_A_LSM_KV_SPEC.md). The static library provides the foundational utilities, a block arena, validated internal keys, a concurrent skip list, a versioned MemTable, WriteBatch, and standalone WAL recovery. M1.5 will join these components through the DB API.
 
 ```mermaid
 flowchart TD
@@ -34,4 +34,12 @@ An internal key orders a user key's versions newest first. To search at sequence
 
 The serialized MemTable writer copies a bounded encoded record into arena storage. A skip-list node points at the full record and the validated internal-key bytes inside it. The writer publishes the new node at level zero after initialization, then links its upper levels. Readers traverse acquire-loaded pointers and borrow values while the table is alive.
 
-Get accepts a read sequence from the caller and ignores newer versions even if they are already physically present. A returned value or tombstone ends the planned multi-source search. A miss allows the caller to search an older source. A future DB supplies the table pin and committed watermark. Table sealing, batch publication, and WAL-backed recovery belong to later phases.
+Get accepts a read sequence from the caller and ignores newer versions even if they are already physically present. A returned value or tombstone ends the planned multi-source search. A miss allows the caller to search an older source. A future DB supplies the table pin and committed watermark. Table sealing and DB-level batch publication belong to later phases.
+
+## M1.4 logging and recovery
+
+`WriteBatch` owns an operation stream. Its internal encoder adds a caller-assigned first sequence and a count. The generic WAL writer uses `WritableFile` to append complete logical payloads as checksummed block fragments. The reader reassembles each payload. `InspectLog` validates the whole batch and the sequence progression before handing borrowed operations to an optional private recovery consumer.
+
+`LogRecovery::Reopen` uses one append-capable handle for scan, optional truncation, sync, and continued writing. Recovery runs with exclusive database ownership. A read error, corrupt record, failed replay callback, or failed sync prevents writer publication. The future DB discards private replay state on failure. It will hold the same database lock through subsequent appends.
+
+The filesystem layer supplies POSIX file operations and a deterministic in-memory Env. The DB will establish the namespace, own the lock and the WAL, prepare all MemTable allocations, and publish the committed sequence after the requested WAL work succeeds. See the [file formats](file_formats.md) and [learning guide](m1-writebatch-wal-guide.md).

@@ -1,0 +1,94 @@
+# M1.4 learning guide · WriteBatch, files, and the WAL
+
+A write-ahead log is an ordered record of changes. A database can reconstruct its in-memory state after a restart by replaying the log. A future LSMKV writer will prepare its in-memory changes, append the batch, perform any required sync, and publish the batch to readers. M1.4 supplies the bytes, file operations, and recovery checks used by that sequence. M1.5 will connect them to the DB API. [Architecture](architecture.md)
+
+## Walk through the implementation
+
+### 1. Serialize an owned batch
+
+`WriteBatch::Add` computes the encoded size using `MeasureBatchAppend`. The function bounds the key and value sizes, count, and available space before adding sizes or handing them to the Varint32 codec. It reserves for the whole operation, writes the type and key, then writes the value for a Put. A Delete ends at the key. If a mutation fails, it restores the previous body size and latches an error. This is necessary because the public mutators return `void`. `WriteBatchAccess::Encode` checks the latched state and calls `ReserveSequenceRange` through `BatchRange`. It writes fixed64 first sequence, fixed32 count, and the existing body into a local string, then swaps the finished bytes into the output.
+
+The encoded body owns the original bytes without needing one allocation per operation. An operation vector could offer easier introspection and consume more per-entry memory. Encoding incurs a second body copy. The existing API keeps sequence assignment external so copying a batch does not reserve or publish any sequence. The ownership test changes the input strings and compares the serialized bytes to a manually written vector. The seeded test checks operations against independently stored values. [Batch implementation](../src/db/write_batch.cc) · [Batch tests](../tests/unit/write_batch_test.cc)
+
+### 2. Decode within trusted bounds
+
+`DecodeWriteBatch` consumes a bounded Slice. It checks the size, fixed header, count, and last sequence. It then calls `TakeOperation` exactly count times. That helper verifies the type and uses the existing canonical length decoder before taking each key and value span. It advances a local cursor and assigns the output view only after the entire payload is consumed. `BatchCursor::Next` walks that validated immutable payload without allocating per operation.
+
+The first pass trades a second scan of the field headers for atomic validation and low memory. An eager vector of owned operations would simplify lifetimes at the cost of duplicate data and per-entry metadata. The returned Slice is valid while the original bytes remain alive and unchanged. Tests pass truncated, noncanonical, and extra bytes to the decoder with an already-valid output and check that it is preserved. [Batch decoder and cursor](../src/db/write_batch.cc) · [Borrowing contract](../src/db/write_batch_internal.h)
+
+### 3. Append with POSIX file descriptors
+
+A descriptor is an integer referencing an open file description in the kernel. An open file description carries status flags such as `O_APPEND`. `PosixEnv::NewWritableFile` opens a regular file with that flag and chooses create-exclusive, create-and-truncate, or existing-only mode. The owning `Fd` closes the descriptor when it leaves scope. `PosixWritable::Append` calls `posix::WriteAll` with the actual `write` syscall. `WriteAll` advances past the returned count, retries `EINTR`, and fails on a zero write. `ReadAt` uses `pread` so positioned reads leave the shared cursor alone. The helper advances both its scratch pointer and offset and returns a successful short count at EOF. The sequential adapter uses that helper with its own cursor.
+
+One successful `write` may accept a prefix, and a successful `read` may return less than requested. Treating those counts as completion can silently drop bytes or create a false EOF. Using `FILE*` would add explicit buffering and flush obligations. The injected syscall tests force interruptions, short counts, zero progress, and read errors. Real temporary-directory tests exercise opening, appending, seeking, truncation, renaming, and closing. [POSIX environment](../src/util/env_posix.cc) · [Syscall loops](../src/util/posix_io.h) · [Env tests](../tests/unit/env_test.cc)
+
+### 4. Generate physical fragments
+
+`LogWriter::Append` tracks `block_offset_`. It fills a remainder of one through six bytes with zeros before moving to the next block. It sets the fragment size to the minimum of the remaining logical bytes and the remaining payload capacity. The beginning/ending pair selects FULL, FIRST, MIDDLE, or LAST. With exactly seven bytes free and a new nonempty record, FIRST consumes those seven header bytes and the following iteration starts on a fresh block. For an empty generic payload, the do-loop emits an empty FULL. `Emit` appends header and payload separately. The writer needs only the small header and padding buffers.
+
+Without fragmentation the format could store one variable-length frame per batch. Fixed blocks limit individual physical reads and give the parser a known capacity at each position. The block size is a format choice and provides no hardware atomicity. Boundary tests check exact fills, all short remainders, and multiple fragments at varying offsets. [Writer](../src/wal/log_writer.cc) · [Writer tests](../tests/unit/log_writer_test.cc)
+
+### 5. Checksum the type and payload
+
+`FragmentChecksum` computes the CRC32C of the one-byte type, extends that CRC over the payload, and masks the finalized value. `MakeHeader` emits explicit bytes in little-endian order. Native C++ struct dumps would tie the format to padding, byte order, and layout. A checksum provides fast accidental-corruption detection. A cryptographic MAC with a secret would be needed to authenticate a file against a malicious writer. The length field is absent from CRC input. The parser instead checks lengths against physical capacity, available bytes, and the logical limit before accepting a fragment. The byte-vector test expects `56 61 BE 59 03 00 01 61 00 FF` for FULL with binary data `61 00 FF`. The reader tests change payload bytes and require corruption even for a complete fragment at EOF. [Header code](../src/wal/log_format.h) · [Reader tests](../tests/unit/log_reader_test.cc)
+
+### 6. Reassemble a logical record
+
+`LogReader` reads against an observed file size. `LoadBlock` expects exactly the bytes implied by that size and surfaces an unexpected short read as an I/O error. In `Read`, an idle reader accepts FULL and returns a complete record, or accepts FIRST and begins collecting. A collecting reader accepts MIDDLE or finishes at LAST. Only FULL and LAST advance the last complete logical-record end. CRC is verified before copying the payload into the bounded assembly buffer. The output keeps the logical start, the final fragment start, and the logical end. Geometric allocation keeps assembly work linear in the payload size and avoids trusting external lengths.
+
+An alternative would spill very large records to disk or deliver streaming payload chunks. Either would complicate whole-batch validation and borrow lifetimes. The tests exercise orphan fragments, interrupted fragment chains, incorrect state transitions, and the 128 MiB cap before a too-large continuation payload is read. [Reader](../src/wal/log_reader.cc) · [File formats](file_formats.md)
+
+### 7. Classify a torn EOF tail
+
+A torn record is a write whose expected bytes are absent or damaged after interruption. The observed bytes must still plausibly be the prefix of a valid append for routine repair. `PlausibleShortHeader` examines any length bytes present in a short header and handles the known CRCs for the cases where only an empty record fits. For a full header, the reader checks capacity, type, transition, and remaining logical space before treating missing payload bytes as incomplete. Complete fragments always pass through checksum verification. A complete fragment chain with a malformed batch, duplicate sequence, or gap returns corruption through `InspectLog`. If only part of the required zero padding was written, observed zero bytes can form an incomplete suffix. Nonzero padding is corruption.
+
+The policy preserves evidence of corruption when observed bytes are impossible. An aggressive recovery strategy that scans forward for another plausible header could silently discard an acknowledged write or replay state past an unknown gap. Tests cut small files at every byte, cut a larger chain near block boundaries and at seeded offsets, and inject complete invalid fragments and batches. [Tail classification tests](../tests/unit/log_reader_test.cc) · [Recovery tests](../tests/unit/log_recovery_test.cc)
+
+### 8. Repair and safely reopen
+
+`InspectLog` validates each complete logical batch and its contiguous sequence range. It can stream the batch to a callback with private state, then reports the observed extent, the end of the last validated batch, the last sequence, and EOF classification. `LogRecovery::Reopen` scans the append handle it owns. In normal mode it truncates a permitted incomplete suffix back to the last validated batch. It synchronizes the same handle and checks the expected size before handing it to the writer. It also synchronizes after a clean scan, since a previous repair may have truncated successfully and failed to sync. It requires the caller to maintain exclusive access. An earlier report cannot authorize repair.
+
+Truncating to a valid FIRST or MIDDLE would retain a still-incomplete batch. Appending at a stale file length can place the next header across the wrong block boundary. The tests repair a torn append, append again, then recover both valid records. They also force failures in reading, truncating, and synchronization and check that no writer is returned. [Recovery implementation](../src/wal/log_recovery.cc) · [Recovery tests](../tests/unit/log_recovery_test.cc)
+
+## Durability, locks, and failures
+
+**Userspace, page cache, and device.** The batch and the current fragment live in userspace. A successful syscall can leave bytes in the OS page cache. Process termination can leave that cache alive, while an OS crash can lose dirty cache pages. Power loss can also lose writes held in a volatile device cache. Linux file sync issues `fdatasync`; it persists contents and metadata needed to retrieve the data. Linux directory sync issues `fsync`. macOS requests `F_FULLFSYNC` for both and returns an error when it cannot establish the stronger operation. A fresh WAL additionally needs the directory entry to survive. Sync operations trade latency and I/O traffic for a stronger persistence boundary. A future group commit can amortize a sync across batches. No measured test here simulates a power cut or tests a storage device's cache guarantees. [Linux fsync(2)](https://www.man7.org/linux/man-pages/man2/fsync.2.html) · [Apple fcntl(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+
+**Exclusive ownership.** `LockFile` uses an advisory, nonblocking exclusive `flock`. A thread using an independently opened descriptor conflicts with another owner in the same process. Independent processes conflict as well. Duplicated or inherited descriptors for an open file description share its lock. Closing the last reference releases it. A kernel crash or process exit can release ownership as descriptors disappear, while the lock file name remains available for the next open. Deleting the lock file can let a competitor create a new inode and obtain a second lock. POSIX record locks have different ownership and close semantics. The tests open twice in one process and launch an independent process that fails while the owner holds the lock and succeeds after release. [Lock test](../tests/unit/env_test.cc) · [Lock probe](../tests/unit/lock_probe.cc) · [Linux flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html)
+
+**Uncertain append or sync.** A failed append can leave a header, partial payload, or all of the bytes the caller attempted to write. A sync error leaves the persistence outcome uncertain. `LogWriter` latches append or sync errors and refuses continued use. Forcing the user-level API to treat this as a definite abort could let a blind retry apply the same logical change twice. The test-only wrapper makes selected writes fail before bytes, after a prefix, or at the header and payload boundary. `MemEnv` preserves open-file ownership across rename or unlink and has a no-op sync for live handles. Its predictable bytes make it useful for failure injection. Modeling reordered and lost writes across a simulated power cycle belongs to M4. [Failure wrapper](../tests/unit/wal_test_support.h) · [MemEnv](../src/util/env_mem.cc)
+
+**Atomic publication after logging.** WAL framing ensures an incomplete logical batch is never returned as complete. At DB level, a separate committed sequence is needed for visibility. Under writer serialization, validate the batch, reserve sequences, allocate and encode every MemTable entry and skip-list node, and check the insertion constraints. Only then append and perform the required sync. Linking prepared nodes after that point must require no fallible work. Release-publish the final sequence, so a reader that acquires the old value ignores new nodes and a reader that acquires the new value sees the batch. A failure before WAL I/O can discard staged work. An error during append or sync shuts down further writes until recovery. After successful sync a crash before acknowledgment can leave a replayable batch. [Design decisions](design.md)
+
+## Interview questions and answers
+
+1. **What is write-ahead logging?** Persist enough change information to reconstruct state before treating the corresponding durable write as published.
+2. **What does an atomic batch promise?** Readers observe the complete ordered batch at one committed watermark. The M1.4 parser supplies a complete validated payload to support later publication.
+3. **Why preserve repeated keys?** Operations own distinct sequences, so Put, Delete, Put on a repeated key retains its defined order and visibility at sequence boundaries.
+4. **How can a `void` mutator report failure?** The batch latches a validation or allocation error, and the status-returning encoder rejects the entire batch until it is cleared.
+5. **Why encode lengths for keys and values?** Arbitrary binary strings can contain any sentinel. A bounded length gives an exact byte span.
+6. **Why use both fixed-width fields and varints?** Fixed offsets simplify the record header. Canonical varints compactly encode common small lengths.
+7. **What is the logical/physical distinction?** The logical record is the complete payload. The physical fragment is a bounded, checksummed portion within one block.
+8. **Why prohibit a header from crossing a block boundary?** The reader can parse one bounded block at a time and validate each fragment's maximum length from its offset.
+9. **What happens with exactly seven bytes left?** A new nonempty logical record emits an empty FIRST in those bytes. An empty logical record uses an empty FULL.
+10. **What does the checksum cover?** CRC32C covers the type byte followed by the fragment's payload. The header holds the masked result as little-endian bytes.
+11. **Does the CRC authenticate a WAL?** No. Anyone changing bytes could recompute the CRC. This format detects accidental corruption and depends on separate structural validation.
+12. **Why is a successful short write possible?** The syscall may consume a prefix before interruption or resource constraints. Advance by the returned count and keep writing.
+13. **How do you handle a zero write for nonempty input?** Return a no-progress I/O error. Otherwise the append loop could spin indefinitely.
+14. **When can you retry `EINTR`?** Retry the appropriate call after an interrupted result as defined by its contract. Preserve any bytes a positive result already reports.
+15. **Why do you avoid retrying `close`?** The kernel may have released and reused the descriptor number. A second close could close a different file.
+16. **Why use `pread`?** It reads at a supplied position without modifying the descriptor's file cursor.
+17. **What does RAII buy you?** Descriptor and lock cleanup follows ownership and scope, including early returns during failed opens or validation.
+18. **Does `write` alone make data durable?** The kernel can acknowledge copied data before storage has persisted it. The DB must request its required synchronization.
+19. **What is the difference between `fdatasync` and `fsync`?** Both flush data. `fdatasync` also flushes metadata needed to retrieve that data, while `fsync` covers the file's associated metadata more broadly.
+20. **Why sync the parent directory?** The durable inode contents can outlive a pathname that was never persisted. An acknowledged new WAL requires durable name publication.
+21. **Why request `F_FULLFSYNC`?** It asks macOS to push synchronization through to the device cache. Under the approved policy, failure is surfaced to the caller.
+22. **How does a duplicate open in the same process conflict?** Each independent open creates a separate open file description, and the advisory exclusive lock applies to that description.
+23. **How do you distinguish short input from malformed input?** Validate all observable structure first. Missing bytes at EOF can be repairable when that structure is consistent.
+24. **Why reject a bad complete checksum at EOF?** Every byte of the fragment is present and the integrity check failed. Truncation would hide corruption.
+25. **Which offset is safe to truncate at?** The end of the last complete and logically validated batch, including its LAST fragment when fragmented. Zero is safe when no complete batch exists.
+26. **What should happen after a failed sync?** Block further writes on the writer, treat the outcome as uncertain, and recover from the bytes actually present.
+27. **What if the latest batch has a valid CRC but its sequence starts too late?** Recovery detects a gap and rejects the log. It cannot safely decide which operations disappeared.
+28. **What makes a failure test deterministic?** A test double selects a particular call and writes a precise prefix or returns a specified error. The expected file bytes and state are reproducible.
+29. **Why can recovery stage state before finishing the scan?** Valid batches can be streamed without storing the entire WAL in memory. The staging state must remain private until scan and reopen succeed.
+30. **Why allocate MemTable nodes before WAL I/O?** Allocation after a durable append could fail, leaving a persisted batch that cannot be installed in the live table. Prepared nodes allow the final in-memory steps to complete without allocation.

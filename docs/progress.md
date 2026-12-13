@@ -435,12 +435,105 @@ No implementation test failures were observed. During implementation review, rec
 
 Native x86-64, x86-64 sanitizers, GitHub-hosted CI for M1.3, real allocation failures, and database-level sequence publication remain unverified. This phase adds no specification deviations or owner-approval decisions.
 
-## M1.4 · Proposed next phase
+## M1.4 · WriteBatch, Env, and standalone WAL
 
-Awaiting technical review and authorization.
+Implemented on `milestone/m1` starting at `e689e2a1277a980950fde50f5bc72507fe86adbe`. The starting worktree was clean. M0 tag resolves to `935d85a4b5739389bc5e3bee7255b5e99b2a1a3d`. M1.0/M1.1 (`6857703`) and M1.2 (`a321287`) are ancestors of M1.3. The original specification matches M0. This phase integrates the six implementation files into `lsmkv::lsmkv` and adds a CTest-discovered test suite extension plus an instrumented subprocess lock probe. The existing presets, warning settings, dependency pins, and CI workflow were retained.
 
-1. Define WriteBatch ownership, validate operation counts and byte limits, reserve the sequence range, and implement bounded batch serialization and decoding.
-2. Define the filesystem interface for checked writes, synchronization, and truncation. Preserve the approved macOS strong-sync policy and expose failure paths for tests.
-3. Implement WAL physical records, 32 KiB block boundaries, fragment types, and masked CRC32C. Test checksums, boundaries, and short writes.
-4. Reassemble complete logical records and validate batches before applying them. Test truncated headers, missing fragments, checksum corruption, and sequence validation.
-5. Apply the approved normal and paranoid recovery rules. Repair only a structurally incomplete tail, truncate at the last valid boundary, sync the repair, and resume with the correct file offset.
+### Full test matrix
+
+| Platform | Preset | Compiler | Passed | Failed | Skipped | CTest wall time |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | Debug | Apple Clang 21.0.0 | 95 | 0 | 0 | 4.01 s |
+| Native macOS ARM64 | Release | Apple Clang 21.0.0 | 95 | 0 | 0 | 1.53 s |
+| Native macOS ARM64 | ASan/UBSan | Apple Clang 21.0.0 | 95 | 0 | 0 | 9.90 s |
+| Native macOS ARM64 | TSan | Apple Clang 21.0.0 | 95 | 0 | 0 | 28.26 s |
+| Ubuntu 24.04 ARM64 container | Debug | GCC 13.3.0 | 95 | 0 | 0 | 1.95 s |
+| Ubuntu 24.04 ARM64 container | Release | GCC 13.3.0 | 95 | 0 | 0 | 0.43 s |
+| Ubuntu 24.04 ARM64 container | ASan/UBSan | Clang 18.1.3 | 95 | 0 | 0 | 5.53 s |
+| Ubuntu 24.04 ARM64 container | TSan | Clang 18.1.3 | 95 | 0 | 0 | 11.11 s |
+| Emulated Ubuntu 24.04 x86-64 container | Debug | GCC 13.3.0 | 95 | 0 | 0 | 8.54 s |
+
+95 distinct tests, including 33 new cases, and 855 successful full-suite executions. No sanitizer findings were reported. Ninja compile command inspection confirmed the sanitizer flags on the library, test executable, and lock probe. Clang static analysis reported zero diagnostics across the six new implementation files. Formatting, workflow lint, and Git whitespace checks passed. Native tools were CMake 4.3.3, Ninja 1.13.2, clang-format 22.1.6, and actionlint 1.7.11. Ubuntu used CMake 3.28.3 and Ninja 1.11.1. Compared Linux input CMake and C++ files against the working tree byte for byte.
+
+### Fault injection, resource use, and limitations
+
+The POSIX I/O tests checked short reads and writes, `EINTR`, zero-progress writes, EOF, and error propagation. Real temporary files covered namespace operations and lock contention across independent opens and processes. The WAL wrapper injected a failure before writing, after an arbitrary prefix, on header and payload writes, and during read, size validation, truncate, sync, and close. A truncate followed by a failed sync produced no writer, including on a clean rescan with another failed sync. The file open tests covered exclusive creation conflicts and missing append targets. Truncation tests cut a small multi-record WAL at every byte and a fragmented WAL at block boundaries plus 64 seeded draws. The seeds were `20261214` for logical batch content, `20261215` for fragmented-log cuts, and `0x4d313457` for varying binary batch contents and offsets. Known byte fixtures independently tested the format and CRC.
+
+Native Debug measurements used macOS `/usr/bin/time -l` with one test per process. These timings are test runtimes and include fixture work.
+
+| Case | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| Exact 128 MiB physical WAL round trip and one-byte-over-limit rejection | 1.88 s | 405,602,304 bytes (386.8 MiB) |
+| Reject oversized continuation before reading its payload | 0.37 s | 271,990,784 bytes (259.4 MiB) |
+| Maximum key and value and cumulative-limit rejection | 0.07 s | 204,996,608 bytes (195.5 MiB) |
+
+The writer streams from caller memory. The reader requests bounded geometric growth for one assembled record and uses a 32 KiB block buffer. Old and new string allocations can overlap during growth. Allocator rounding and the test process contribute to RSS beyond logical payload size. The max WAL fixture frees its input before decoding. Batch encoding holds the owned body and serialized output. Batch decoding and replay iteration allocate no per-operation storage. Files of unbounded total length are streamed one record at a time. M1 DB memory limits are separate from the size cap on one encoded batch.
+
+The native macOS test printed `file sync: OK; directory sync: OK` for its temporary filesystem. Device-level persistence, real power cuts, behavior on other macOS filesystems, network-filesystem lock semantics, native x86-64, x86-64 sanitizer configurations, and forced allocator failure remain unverified. The in-memory Env and injected truncations exercise logical behavior only. Linux runs used containers on the Mac. M1.4 has no hosted CI result while the changes are uncommitted. The specification and previously approved policy remain the reference. This implementation records choices for deferred mutator errors, generic zero-length records, and sync on every recovery reopen. None changes the approved format or policy.
+
+### Commands executed
+
+Native builds and tests used the preset loop below. Logs remain under `build/<preset>/m14-ctest.log`.
+
+```sh
+export PATH="/private/tmp/lsmkv-m0-deps/bin:$PATH"
+for preset in debug release asan-ubsan tsan; do
+  cmake --preset "$preset"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m14-ctest.log" 2>&1
+done
+ctest --preset debug -V -R EnvTest.PosixSyncReportsPlatformSupportAndErrors
+for test in LogWriterTest.MaximumLogicalRecordOnDisk LogReaderTest.OversizedLogicalRecordHeaderIsCorruptionBeforePayloadRead; do
+  /usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter="$test"
+done
+/usr/bin/time -l build/debug/tests/lsmkv_unit_tests --gtest_filter=WriteBatchTest.AcceptsMaximumKeyAndValue
+```
+
+The Linux build ran through `docker exec lsmkv-m14-arm64 bash -ec` and `docker exec lsmkv-m14-amd64 bash -ec` with the workspace mounted read-only at `/source`. The source was copied to `/tmp/lsmkv` in each container. Ubuntu 24.04 containers used `g++`, `cmake`, `ninja-build`, and `ca-certificates`; ARM64 also installed `clang-18` and `libclang-rt-18-dev`. The emulated x86-64 loop contained only `debug`. Logs were copied to `build/debug/m14-ubuntu-<arch>-<preset>.log` before the two disposable containers were removed.
+
+```bash
+mkdir -p /tmp/lsmkv
+cd /tmp/lsmkv
+cp -R /source/{CMakeLists.txt,CMakePresets.json,include,src,tests} .
+for preset in debug release asan-ubsan tsan; do
+  args=(-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  if [[ "$preset" == release ]]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src)
+  fi
+  if [[ "$preset" == asan-ubsan || "$preset" == tsan ]]; then
+    export CC=clang-18 CXX=clang++-18
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1 --output-on-failure > "build/$preset/m14-ctest.log" 2>&1
+done
+```
+
+```sh
+for source in src/db/write_batch.cc src/util/env_mem.cc src/util/env_posix.cc src/wal/log_reader.cc src/wal/log_recovery.cc src/wal/log_writer.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m14-$(basename "$source" .cc).plist"
+done
+/opt/homebrew/opt/llvm/bin/clang-format --dry-run --Werror $(git ls-files --others --exclude-standard include src tests | rg '\.(cc|h)$')
+actionlint
+git diff --check
+git diff --exit-code m0 -- PROJECT_A_LSM_KV_SPEC.md
+git diff --exit-code e689e2a -- src/memtable CMakePresets.json .github/workflows
+git branch --show-current
+git rev-parse HEAD
+```
+
+### Defects found and fixed
+
+The first POSIX build exposed a retry helper that assumed the error sentinel was an integer. `opendir` uses a null pointer, so the helper now accepts its call site's sentinel. The first focused WAL run found an off-by-one fixture. Its value length occupies three varint bytes, giving 18 bytes of logical overhead for that particular Put. The corrected fixture lands at the intended padding offset. The first build of the seeded WAL test tried to create a Slice from a temporary string. The existing deleted constructor caught it. A scoped owner now lasts through append. Review also caught a reopen path that could skip synchronization after a prior truncate succeeded and sync failed. Every recovery reopen now syncs the validated extent. The retry case is tested. The final matrix ran with these fixes.
+
+### Proposed M1.5 order
+
+1. Define DB ownership, directory initialization, durable namespace setup, and a persistent `LOCK`. Keep the lock while the DB holds `000001.log` and through close. Use exclusive create for a new WAL and validated reopen for an existing WAL.
+2. Own a private MemTable during replay. Validate the full single WAL with contiguous sequences and publish DB handles only when replay and any repair succeed.
+3. Under a single writer, validate the batch, fast-path zero operations, reserve a nonempty sequence range, encode the batch, and prepare all MemTable records and skip-list nodes.
+4. Tie each prepared batch to one pinned MemTable and its arena. Validate all insertion constraints and duplicates against both the live table and prepared keys while holding writer serialization. Repeated user keys retain distinct sequences. Either release private allocations on abandonment or keep unreachable arena bytes bounded until teardown.
+5. Append and perform required sync. Failures before WAL I/O discard the preparation and leave the committed watermark intact. Append or sync errors preserve the old watermark, close the write path, and require reopen to discover the actual result.
+6. After the WAL succeeds, link prepared nodes with no allocation or fallible validation and release-store the last sequence. Readers acquire-load that watermark and pin the table. A crash after sync and before acknowledgement may leave a fully replayable batch.
+7. Expose `Put`, `Delete`, `Write`, `Get`, and reopen through DB ownership. Test atomic visibility, deterministic preparation failures, sync failure, and successful recovery before any optimization.
+
+M1.4 is ready for technical review. M1.5 implementation awaits authorization.
