@@ -692,6 +692,8 @@ The §10 M1 gates have evidence. Recommend repository-owner approval and publica
 
 ### Proposed M2 implementation order
 
+This M1 handoff records the initial plan. The [accepted M2.0 phase gates](m2-storage-spec.md#implementation-dependency-graph-and-acceptance) govern implementation.
+
 The M2 acceptance gates are reopen persistence after flush, successful verification by `sst_dump`, and differential testing with Reopen. The following order follows §§4.5, 4.6, 4.7, 4.9, and 10. [M2 specification](../PROJECT_A_LSM_KV_SPEC.md#10-milestones-acceptance-criteria-per-milestone)
 
 1. **Set the byte-format contracts and build the block layer.** Pin the restart-entry, restart-array, trailer checksum, compression type, separator, and BlockHandle encodings. Pin the 48-byte footer, magic, padding and absent-filter representation before writing files. M2 needs the table format and a filter-slot decision. Bloom work is scheduled for M3. Implement `BlockBuilder` and `Block` with bounded canonical decoding and seek support. Test exact bytes, round trips, restart seeks, malformed offsets, checksum failures, and truncated trailers.
@@ -702,3 +704,70 @@ The M2 acceptance gates are reopen persistence after flush, successful verificat
 6. **Run M2 acceptance.** Verify database state after flush and reopen, use `sst_dump` to verify the persisted SSTables, and extend the independent differential stream to exercise flush and Reopen with data split across live and persisted sources. Include corruption, regression, sanitizer, and memory-budget evidence. Compaction and public snapshots remain later milestones.
 
 M2 must evolve the M1 single-file namespace check, mandatory replay from sequence one, one-table lifetime, and never-retire-WAL assumptions. It should retain prepared non-failing publication, one captured read watermark, conservative corruption treatment, exclusive ownership, and the existing sync policy. The precise multi-WAL replay and CURRENT installation rules need design review before implementation.
+
+## M2.0 · Architecture and specification
+
+### Baseline verification
+
+The clean local `main`, tracked `origin/main`, published `refs/heads/main`, and peeled `m1` all resolved to `526b2a37e760e01f078e0d271ef21a4fdc0d0b0d`. The annotated `m1` tag object was `19437f9daddca420229d8472183b68be0f25391b` locally and on origin. Neither the local nor published refs had a `milestone/m2` branch before this work. Created local `milestone/m2` at verified `main`. The repository-local author is Shrankhala Singh <167643210+shrankhalalala@users.noreply.github.com>. The `m0` and `m1` refs and the backup stash at `4e64da91b3105b0c1251c5de15639286061d4a80` retain their starting IDs. All eight jobs for the published merge completed successfully on the macOS and Ubuntu workflow matrix. [Published M1 CI run](https://github.com/shrankhalalala/lsmkv/actions/runs/49145072035)
+
+### Fresh regression results
+
+Native macOS 27.2.1 ARM64, Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. The ordinary suites each ran 98 unit, 18 integration, eight reference model and two seeded differential cases. The four local preset runs and the separate Debug process-crash suite had zero failures and skips, with no reported sanitizer findings. Hosted Linux results above were inspected separately.
+
+| Suite | Passed | CTest wall time |
+| --- | ---: | ---: |
+| Debug | 126 | 6.08 s |
+| Release | 126 | 2.74 s |
+| ASan + UBSan | 126 | 15.31 s |
+| TSan | 126 | 39.70 s |
+| Debug opt-in process crash | 17 | 2.05 s |
+
+Two direct Release differential runs each passed one million generated API calls and five reopens. All generated writes used `sync=false`. The driver reported these durations and process peak RSS while the two runs were executed concurrently. Values represent regression evidence, with no comparison between seeds or to earlier timings. An initial run of seed 1103 reached its full successful workload summary, but the macOS `/usr/bin/time -l` wrapper returned an error reading `kern.clockrate` inside the sandbox. The direct rerun exited successfully and supplies the figures below.
+
+| Seed | API calls | Mutations | Final WAL bytes | Elapsed | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1103 | 1,000,000 | 1,252,409 | 44,232,621 | 11.2952 s | 233,947,136 |
+| 84589 | 1,000,000 | 1,250,995 | 44,225,994 | 11.2446 s | 233,717,760 |
+
+Commands used from the repository root follow. Ensure Ninja is on PATH. Clean rebuilds used the local CMake dependency source trees for the pinned GoogleTest and Google Benchmark inputs. CMake reported the benchmark source override as unused on non-Release configurations. Logs are under the corresponding ignored build directories.
+
+```sh
+git ls-remote origin refs/heads/main refs/heads/milestone/m2 refs/tags/m1 'refs/tags/m1^{}'
+git rev-list --left-right --count main...origin/main
+git switch -c milestone/m2 main
+for preset in debug release asan-ubsan tsan; do
+  out="build/$preset/m20-baseline"
+  cmake --preset "$preset" --fresh -DLSMKV_ENABLE_CRASH_TESTS=OFF \
+    -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src" \
+    -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build/release/_deps/googlebenchmark-src" \
+    > "$out-configure.log" 2>&1 &&
+  cmake --build --preset "$preset" --clean-first > "$out-build.log" 2>&1 &&
+  ctest --preset "$preset" -j1 > "$out-ctest.log" 2>&1 || exit
+done
+cmake --preset debug -B build/m20-crash -DLSMKV_ENABLE_CRASH_TESTS=ON \
+  -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src" \
+  > build/m20-crash-configure.log 2>&1
+cmake --build build/m20-crash --parallel 2 > build/m20-crash-build.log 2>&1
+ctest --test-dir build/m20-crash -L crash -j1 --output-on-failure > build/m20-crash-ctest.log 2>&1
+build/release/tests/lsmkv_differential --tier 1m --seed 1103 > build/release/m20-baseline-million-1103-direct.log 2>&1
+build/release/tests/lsmkv_differential --tier 1m --seed 84589 > build/release/m20-baseline-million-84589.log 2>&1
+git diff --check
+git diff --exit-code m1 -- PROJECT_A_LSM_KV_SPEC.md include src tests tools CMakeLists.txt CMakePresets.json .github/workflows
+```
+
+### Initial specification and review handoff
+
+The M1 implementation supplies the comparator, checked sequence ranges, prepared atomic publication, generic WAL framing, three-way MemTable lookup and file barriers. M2 must add pinned state, seeded multi-WAL replay, durable file publication and manifest-aware namespace validation. The initial review covered the proposed SSTable and manifest encodings, flush and recovery states, crash matrix and phase gates. At that point, open decisions included M1 adoption without M1-reader downgrade after publication, the inherited LOCK-only failure policy, Bloom sequencing and the stated format bounds and verification policies. M2.1 awaits authorization. [Storage design](m2-storage-spec.md) · [Wire formats](file_formats.md#m2-formats) · [Design decisions](design.md#m20-decisions)
+
+### Independent assessment
+
+Verified the original logs, eight published CI jobs and repository refs against the M1 merge during the review. Traced metadata writeback, root selection, migration, read ordering, waiter progress and resource limits. The original verdict was **REJECTED** for the first publication protocol. The first review required checksummed root selection, an explicit committed manifest extent and a decision on the durable active-WAL boundary. The review records the candidate protocol and required crash matrix. Documentation corrections clarify bootstrap, format bounds, ownership and phase gating. M2.1 remained outside the review scope. [Independent M2.0 assessment](m2-architecture-review.md)
+
+### Owner-authorized remediation and final reassessment
+
+**ACCEPTED at the specification level.** The owner approved checksummed CURRENT, committed manifest extents, a durable active WAL endpoint, additional barriers, strict legacy adoption and fail-closed recovery of required data. The final protocol adds a checksummed settled guard to detect an older but checksum-valid CURRENT. An acknowledged synced batch follows WAL Sync, CURRENT replacement and directory sync, guard replacement and directory sync, and one in-memory watermark publication. A failed sync can have taken effect, so uncertainty stops mutation until Open. Legacy adoption performs no repair; the offline copy procedure handles suspicious WAL tails.
+
+The reassessment closes all original critical and high findings at the specification level, records all ten finding dispositions, and attaches a detailed crash matrix and phase tests. The expected cost is four extra sync barriers and 136 logical metadata payload bytes per synced batch. This is operation accounting, with runtime and filesystem amplification reserved for measurement. Physical power loss and coherent rollback of both metadata files remain explicit model limitations.
+
+Remediation verification includes standalone golden-record byte and CRC checks, rejection of 1,088 individual bit flips, and a finite check of 16 reachable publication/acknowledgement states. Also verified document links, whitespace, and source/ref equivalence against M1. M1 runtime evidence remains the earlier baseline. The owner accepted this specification and authorized closure with a local documentation checkpoint on `milestone/m2`. M2.1 awaits explicit owner authorization. [Final assessment](m2-architecture-review.md) · [Storage contracts](m2-storage-spec.md) · [Wire formats](file_formats.md#m2-formats)

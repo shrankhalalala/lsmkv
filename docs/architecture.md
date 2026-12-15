@@ -24,6 +24,12 @@ The target read path resolves the newest version visible at the read sequence. F
 
 M1 holds an exclusive database-directory lock and replays a single WAL before serving reads. Flush, MANIFEST, and snapshot support arrive in later phases. See the [design decisions](design.md) for recovery and durability contracts.
 
+## M2.0 storage architecture
+
+M2 adds L0 SSTables, one flush worker, pinned read views and a manifest with explicit WAL generations. Checksummed CURRENT selects an exact committed manifest prefix and records an exact synced active WAL batch endpoint. The separately synced `CURRENT.guard` detects rollback of CURRENT alone. Sync the data first, then publish CURRENT and settle its guard before a synced-write acknowledgement or WAL retirement. Recovery validates the selected extents and never derives authority from physical EOF, leftover temps or the largest numbered file. M1 adoption preserves a clean WAL and requires explicit offline repair of suspicious legacy bytes. The architecture is accepted at the specification level; implementation awaits authorization. [M2 storage specification](m2-storage-spec.md) · [Independent reassessment](m2-architecture-review.md)
+
+The implementation described below remains the published M1 baseline.
+
 ## M1.2 building blocks
 
 The arena provides raw storage, stable addresses, and bulk reclamation for MemTable records and skip-list nodes. Placement new starts typed object lifetimes.
