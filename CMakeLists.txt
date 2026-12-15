@@ -24,6 +24,9 @@ add_library(lsmkv STATIC
   src/db/internal_key.cc
   src/db/write_batch.cc
   src/memtable/memtable.cc
+  src/table/block.cc
+  src/table/block_builder.cc
+  src/table/block_format.cc
   src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc

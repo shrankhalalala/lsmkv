@@ -771,3 +771,78 @@ Verified the original logs, eight published CI jobs and repository refs against 
 The reassessment closes all original critical and high findings at the specification level, records all ten finding dispositions, and attaches a detailed crash matrix and phase tests. The expected cost is four extra sync barriers and 136 logical metadata payload bytes per synced batch. This is operation accounting, with runtime and filesystem amplification reserved for measurement. Physical power loss and coherent rollback of both metadata files remain explicit model limitations.
 
 Remediation verification includes standalone golden-record byte and CRC checks, rejection of 1,088 individual bit flips, and a finite check of 16 reachable publication/acknowledgement states. Also verified document links, whitespace, and source/ref equivalence against M1. M1 runtime evidence remains the earlier baseline. The owner accepted this specification and authorized closure with a local documentation checkpoint on `milestone/m2`. M2.1 awaits explicit owner authorization. [Final assessment](m2-architecture-review.md) · [Storage contracts](m2-storage-spec.md) · [Wire formats](file_formats.md#m2-formats)
+
+## M2.1 · Data block codec and restart seeks
+
+Started from clean `milestone/m2` at accepted M2.0 checkpoint `0fc929be8d25ecac0e4edab2afc6e34a100a8b1d`. Verified the local author and the M0/M1 tags and backup stash. The implementation reuses M1's internal-key validator and comparator, canonical fixed and variable-width codecs, CRC32C, Slice and Status. The wire format and project specification are unchanged.
+
+### Interfaces and scope
+
+- `src/table/block_builder.{h,cc}` owns one data payload under construction. `Add` validates comparator order, value type, restart state, and the size of the eventual trailer before changing the entry stream. `Finish` consumes the builder and replaces the caller's output only on success.
+- `src/table/block.{h,cc}` validates a borrowed immutable payload via `Block::Open`. `BlockCursor` supports First, Seek, Next, Valid and status. Seek binary-searches in-place restart keys, then walks to the lower bound. The cursor owns its reconstructed key and borrows its value. Normal EOF stays OK and invalidates the position. A failed Open preserves the previous output.
+- `src/table/block_format.{h,cc}` handles canonical BlockHandle bytes and the standalone five-byte trailer. The trailer verifies masked CRC32C over payload then compression type before reporting an unsupported type. No table framing or index block implementation is part of this phase.
+- `tests/unit/block_test.cc` adds 13 GoogleTest cases. The root and test CMake files register the sources and use the existing library/test instrumentation. Format and ownership notes are in [file formats](file_formats.md#sstable-v1-layout) and [design decisions](design.md#m21-block-ownership-and-validation).
+
+### Acceptance matrix
+
+| M2.1 criterion | Evidence |
+| --- | --- |
+| Golden bytes and independent decoding | Literal 19-byte minimum payload, binary history payload with two restarts, independently encoded 127/128 length transitions, long shared-prefix varint, handles, and exact five-byte CRC trailer. Golden blocks are checked against builder output and decoded independently. |
+| Comparator order, binary values, versions and tombstones | Preserved min/max sequences, zero bytes, empty values and tombstones. Duplicate or out-of-order input, unsupported record types and nonempty tombstones are rejected. |
+| Seek and traversal | The golden history tests cover exact and missing keys, before/after boundaries, repeated seeks, a real restart, variable restart spacing, long prefixes, deletion versions and a sequence-zero seek. Randomized lower bounds use a reference sorted vector and the M1 comparator. |
+| Checked format and allocation limits | Exact 65 MiB block payload with a 64 MiB value and max internal key. Excess input is rejected. The decoder checks restart geometry, canonical integer encodings, framing, reconstructed key lengths, type and ordering. Tests include 30 malformed fixtures, all 19 strict prefix cuts of the minimum block, and an excessive 65,536-entry restart span both at EOF and before another restart. |
+| Failure and status behavior | A failed Add leaves earlier entries buildable. Failed Finish, handle decode and Open preserve their outputs. The trailer distinguishes corrupt bytes from a checksummed unsupported codec. |
+| Seeded comparison and mutation | Seeds 1103, 84589 and 0x67B2 cover 72 datasets across six restart intervals, 6,912 inserted and traversed entries, 9,216 reference seeks, and 768 mutation cases. The mutations include 384 payload bit flips tested against the original trailer and 384 truncations. Structurally valid changed payloads are traversed and checked. |
+
+The block reader intentionally does not own or copy the payload. Callers must retain immutable bytes while any block or cursor uses them. Structural validity alone does not detect mutations that produce different legal data. The standalone trailer check covers that case when metadata supplies a checksum. M2.2 will own file placement, checking handles against file geometry and coupling CRC verification to reads. No benchmark or physical power-loss result is claimed.
+
+### Verification results
+
+Native macOS ARM64 27.2.1 with Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. Each run included all 126 ordinary M1 cases, all 13 M2.1 cases and the 17 opt-in M1 process-crash cases. There were no skips, compiler warnings or sanitizer findings. Clang static analysis returned zero diagnostics in all three new translation units. Linux was not run.
+
+| Preset | Passed | Failed | Skipped | CTest wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Debug | 156 | 0 | 0 | 6.69 s |
+| Release | 156 | 0 | 0 | 3.35 s |
+| ASan + UBSan | 156 | 0 | 0 | 16.63 s |
+| TSan | 156 | 0 | 0 | 45.54 s |
+
+The Release M1 differential driver passed two one-million-call runs with five reopens each. Seed 1103 took 10.7002 s with 233,865,216 bytes peak RSS. Seed 84589 took 11.5365 s with 233,652,224 bytes peak RSS. Separate runs of the exact-cap block case used 262,520,832 bytes peak RSS under ASan+UBSan and 281,460,736 bytes under TSan, from macOS `RUSAGE_CHILDREN.ru_maxrss`. The differential driver measures the existing M1 API path. Neither timing measures M2 SSTable I/O.
+
+The following commands ran from the repository root with Ninja on PATH and the pinned dependency source trees already available under `build/`.
+
+```sh
+for preset in debug release asan-ubsan tsan; do
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src")
+  if [ "$preset" = release ]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build/release/_deps/googlebenchmark-src")
+  fi
+  cmake --preset "$preset" "${args[@]}" > "build/$preset/m21-configure.log" 2>&1
+  cmake --build --preset "$preset" > "build/$preset/m21-build.log" 2>&1
+  ctest --preset "$preset" -j1 > "build/$preset/m21-ctest.log" 2>&1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed" > "build/release/m21-million-$seed.log" 2>&1
+done
+for preset in asan-ubsan tsan; do
+  python3 - "$preset" <<'PY'
+import resource, subprocess, sys
+preset = sys.argv[1]
+subprocess.run([f"build/{preset}/tests/lsmkv_unit_tests", "--gtest_filter=DataBlockTest.MaximumKeyValueAndExactBlockCap"], check=True)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+PY
+done
+clang-format --dry-run --Werror src/table/block*.h src/table/block*.cc tests/unit/block_test.cc
+for source in src/table/block.cc src/table/block_builder.cc src/table/block_format.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m21-$(basename "$source" .cc).plist"
+done
+git diff --check
+```
+
+No wire or architectural deviations were identified. The phase implements standalone data blocks and codecs, with the M1 database path unchanged. **Implementation handoff verdict — READY FOR INDEPENDENT ASSESSMENT.** At handoff the changes were uncommitted on `milestone/m2`.
+
+### Independent assessment and closure
+
+**ACCEPTED.** The assessment reproduced and corrected a moved-cursor validity defect, repeated work over long compressed prefixes, and a GCC warning in the mutation test. Three targeted tests bring the M2.1 total to 16. The wire format and M1 behavior remain intact. All ten independent macOS and Linux configurations passed 159 tests each, including the complete opt-in process-crash suite, with zero failures, skips or sanitizer findings. The six additional Release differential runs passed one million calls and five reopens each. Emulated x86-64 sanitizer presets and native x86-64 were not exercised and are outside the M2.1 gate. [Findings, acceptance matrix, commands and exact results](m2-1-assessment.md)
+
+The local checkpoint is authorized by the accepted assessment. M2.2 awaits explicit authorization.
