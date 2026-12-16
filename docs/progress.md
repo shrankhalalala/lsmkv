@@ -971,3 +971,110 @@ No wire or architectural deviations were identified. Table Open intentionally le
 **ACCEPTED.** Independent review fixed oversized cursor buffer retention and a stale position after seeking with an unassigned internal key. Five targeted tests bring M2.2 to 19 cases. Verified the published golden table, independently checksummed structural failures, the specified lazy validation boundary, repeated Verify, checked I/O and cross-block history. The wire format, M1 path and public API remain intact. All ten independent configurations passed 178 tests each, including the 17 opt-in process-crash cases, with zero failures, skips or sanitizer findings. Six Release differential runs each passed one million calls and five reopens. [Findings, acceptance matrix, I/O measurements and commands](m2-2-assessment.md)
 
 The accepted assessment authorizes the local checkpoint. M2.3 awaits explicit authorization.
+
+## M2.3 — Standalone SSTable verification utility
+
+Implementation started from clean branch `milestone/m2` at the accepted M2.2 checkpoint `c0e282670f0c12ce30f0aa2727e2a67b8ec8d2ef`. Its ancestry includes M2.1 `854ff4e0465784c50df7e06f646de33be08cbb00`, M2.0 `0fc929be8d25ecac0e4edab2afc6e34a100a8b1d`, and M1 `526b2a37e760e01f078e0d271ef21a4fdc0d0b0d`. The repository-local author is Shrankhala Singh <167643210+shrankhalalala@users.noreply.github.com>.
+
+The root build adds a standalone C++17 `sst_dump` target linked to the existing library and build options. The command opens a single file through the production Env, calls `Table::Verify`, and emits the complete version 1 summary after verification. The table and its read descriptor are owned by the reader and released by RAII on success and error. The command reuses the accepted reader's resident index and per-block traversal, so the working set depends on the index and largest visited block. Key formatting uses a 512-byte stack buffer. There are no deviations from the accepted M2.3 gate. [Accepted gate](m2-storage-spec.md#implementation-dependency-graph-and-acceptance) · [Operator guide](sst-dump.md)
+
+### Acceptance evidence
+
+| Gate | Evidence |
+| --- | --- |
+| Standalone, shared reader | `sst_dump --verify FILE` calls `Table::Open` and `Table::Verify`. The CLI relies on the existing format and public API. |
+| Full verification before status 0 | The executable rejects a damaged later block and checksum-valid index inconsistencies. Shallow Open and indexed lookup intentionally validate only the structures they read. |
+| Verified summary | The published 98-byte fixture checks the exact stdout. A separate two-block fixture checks multi-block summaries. Sequence extrema and boundary records retain historical versions and tombstones. |
+| Binary safety | Lowercase `0x`-prefixed hexadecimal encodes the entire boundary key. Tests cover empty keys and values, control bytes, non-UTF-8, a 64 KiB key, and a 64 MiB binary value. The summary omits value bytes. Error paths escape control bytes, quotes and backslashes. |
+| Streams and status | Help writes syntax to stdout. Usage errors return 2 with syntax on stderr. Missing, permission-denied, non-regular, truncated, corrupt and unsupported inputs return 1 with diagnostics and empty stdout. Closed output pipes return 1, and Linux `/dev/full` exercises write failure. |
+| Corruption | Deterministic fixtures exercise framing, footer, CRCs, block extents, malformed records, cross-block order, wrong separators and a future format version. The published fixture is independent of the builder. |
+| Read-only | Repeated success and failure tests compare file bytes and directory entries. The tool opens a read-only descriptor and has no DB handle or DB lock. Ordinary access-time updates are possible. |
+| Resource and scope | The native large-file probe checks complete output and measures peak RSS. The seven subprocess tests and the regression matrix exercise the existing reader, M1 engine and process-crash suite. |
+
+Version 1 requires a nonempty table. The zero-byte fixture is rejected as corruption. Verification expects a stable SSTable and cannot authenticate a structurally valid, checksummed replacement. The accepted table reader's lazy-lookup boundary is documented in the operator guide. The permission-denial assertion runs as a non-root user on macOS and is bypassed in the root-run Linux containers. Linux x86-64 runs use emulation, with sanitizer coverage provided by the ARM64 environments.
+
+### Resource probe
+
+The Release builder generated a 69,938,474-byte table with 773 data blocks and 4,097 records. It contains 4,096 versions of a 192-byte user key, including a tombstone every 17 sequences, and a record with a 64 KiB key and a 64 MiB binary value. A fresh Python process per preset timed `build/<preset>/sst_dump --verify "$fixture"` and measured the child's peak RSS with `resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss` on macOS. Each run emitted 131,715 bytes of stdout, preserved the input SHA-256, returned 0 and produced empty stderr. These timings are local observations.
+
+| Native macOS ARM64 preset | Peak RSS bytes | Elapsed |
+| --- | ---: | ---: |
+| Debug | 69,451,776 | 0.133 s |
+| Release | 69,517,312 | 0.043 s |
+| ASan + UBSan | 95,436,800 | 0.641 s |
+
+### Regression commands
+
+The native matrix ran on macOS ARM64 with Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. Ninja was on `PATH` and FetchContent used the existing dependency checkouts. The standalone-target build and focused executable suite used `cmake --build --preset debug --target sst_dump` and `ctest --preset debug -R '^SstDumpTest\\.' --output-on-failure`. The full native run used the following commands.
+
+```bash
+for preset in debug release asan-ubsan tsan; do
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON "-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=$PWD/build/debug/_deps/googletest-src")
+  if [ "$preset" = release ]; then
+    args+=("-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=$PWD/build/release/_deps/googlebenchmark-src")
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed"
+done
+clang-format --dry-run --Werror tools/sst_dump.cc tests/integration/sst_dump_test.cc
+xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc tools/sst_dump.cc -o build/debug/m23-sst-dump.plist
+git diff --check
+```
+
+The Linux builds ran in existing Ubuntu 24.04.5 containers with CMake 3.28.3, Ninja 1.11.1 and a read-only `/source` mount. GCC 13.3.0 built the ordinary presets. Clang 18 built the ARM64 sanitizer presets. Run the following script with `docker exec lsmkv-m16-arm64 bash -ec '<script>' bash debug release asan-ubsan tsan` or `docker exec lsmkv-m16-amd64 bash -ec '<script>' bash debug release`.
+
+```bash
+set -eu
+workspace=$(mktemp -d /tmp/lsmkv-m23.XXXXXX)
+cd "$workspace"
+cp -R /source/CMakeLists.txt /source/CMakePresets.json /source/include /source/src /source/tests /source/tools .
+for input in CMakeLists.txt CMakePresets.json include src tests tools; do diff -qr "$input" "/source/$input"; done
+for preset in "$@"; do
+  unset CC CXX
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  case "$preset" in
+    release) args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src) ;;
+    asan-ubsan|tsan) export CC=clang-18 CXX=clang++-18 ;;
+  esac
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1
+done
+status=0
+build/release/sst_dump --help >/dev/full 2>build/release/m23-full.log || status=$?
+test "$status" -eq 1
+grep -F 'failed to write standard output' build/release/m23-full.log
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed"
+done
+for input in CMakeLists.txt CMakePresets.json include src tests tools; do diff -qr "$input" "/source/$input"; done
+```
+
+### Regression results and handoff
+
+| Environment | Debug | Release | ASan + UBSan | TSan |
+| --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | 7.60 s | 3.79 s | 26.25 s | 66.51 s |
+| Ubuntu ARM64, Docker VM | 4.70 s | 1.22 s | 16.01 s | 36.59 s |
+| Ubuntu x86-64, emulated in Docker VM | 21.52 s | 8.28 s | — | — |
+
+Each reported CTest run passed 185 tests, including seven CLI tests, 17 opt-in process-crash tests, and the 10,000-call differential workloads with seeds 1103 and 84589. These fresh runs totaled 1,850 passes, with zero failures, skips, sanitizer findings or compiler warnings. ClangFormat, Clang static analysis and the whitespace check passed.
+
+| Release differential environment | Seed | API calls | Reopens | Elapsed | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | 1103 | 1,000,000 | 5 | 14.8227 s | 233,701,376 |
+| Native macOS ARM64 | 84589 | 1,000,000 | 5 | 14.2388 s | 233,619,456 |
+| Ubuntu ARM64, Docker VM | 1103 | 1,000,000 | 5 | 13.8933 s | 243,326,976 |
+| Ubuntu ARM64, Docker VM | 84589 | 1,000,000 | 5 | 12.1876 s | 243,081,216 |
+| Ubuntu x86-64, emulated in Docker VM | 1103 | 1,000,000 | 5 | 13.2308 s | 247,320,576 |
+| Ubuntu x86-64, emulated in Docker VM | 84589 | 1,000,000 | 5 | 12.3148 s | 247,205,888 |
+
+**Implementation handoff verdict — READY FOR INDEPENDENT ASSESSMENT.** Seven M2.3 files remain unstaged on `milestone/m2`. The accepted checkpoints, M0/M1 tags and stash were verified at their starting object IDs.
+
+### Independent assessment and closure
+
+**ACCEPTED.** The independent review documented the stable-file boundary, added exact executable coverage for interior sequence extrema across blocks, and bounded the CLI CTest cases to 30 seconds. The CLI and accepted production reader required no fixes. Ten fresh configurations passed 186 tests each, including eight CLI tests and 17 opt-in process-crash tests, with zero failures, skips, compiler warnings or sanitizer findings. Six additional Release differential runs each completed one million calls and five reopens. The assessment verified partial and failed stdout writes, permission denial under non-root users, filesystem error propagation and input preservation. The published wire format, public API and M1 database path are preserved. M2.4 awaits explicit authorization. [Independent assessment, exact commands and results](m2-3-assessment.md)

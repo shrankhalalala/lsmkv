@@ -85,6 +85,15 @@ endif()
 
 target_link_libraries(lsmkv PRIVATE lsmkv_build_options Threads::Threads)
 
+add_executable(sst_dump tools/sst_dump.cc)
+target_include_directories(sst_dump PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(sst_dump PRIVATE lsmkv::lsmkv lsmkv_build_options)
+set_target_properties(sst_dump PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
+
 if(BUILD_TESTING)
   set(BUILD_GMOCK OFF)
   set(INSTALL_GTEST OFF)

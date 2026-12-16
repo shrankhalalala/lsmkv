@@ -31,6 +31,8 @@ ctest --preset debug
 
 Other presets are `release`, `asan-ubsan`, and `tsan`. On Ubuntu, use Clang 18 and its sanitizer runtime for sanitizer presets, as configured in CI. CMake verifies pinned GoogleTest and Google Benchmark archives. The Release preset builds the Google Benchmark library. For offline builds, use trusted unpacked copies via `FETCHCONTENT_SOURCE_DIR_GOOGLETEST` and, for Release, `FETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK`. [Build configuration](CMakeLists.txt)
 
+Use `build/debug/sst_dump --verify FILE` to verify a standalone SSTable and view its summary. [SSTable verification guide](docs/sst-dump.md)
+
 The ordinary build runs unit, integration, reference-model, and seeded differential tests. Process-crash testing uses a separate build with `LSMKV_ENABLE_CRASH_TESTS=ON`. Default builds and ordinary CI exclude it. [Reproduction commands](docs/m1-acceptance-report.md#m164--process-crash-runtime-verification)
 
 ## Public API example

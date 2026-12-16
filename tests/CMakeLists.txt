@@ -1,5 +1,6 @@
 add_executable(lsmkv_unit_tests
   integration/db_test.cc
+  integration/sst_dump_test.cc
   unit/arena_test.cc
   unit/block_test.cc
   unit/coding_test.cc
@@ -18,7 +19,7 @@ add_executable(lsmkv_unit_tests
   unit/temp_directory_test.cc
   unit/write_batch_test.cc
 )
-target_include_directories(lsmkv_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_include_directories(lsmkv_unit_tests PRIVATE "${PROJECT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(lsmkv_unit_tests PRIVATE lsmkv::lsmkv lsmkv_build_options GTest::gtest_main Threads::Threads)
 set_target_properties(lsmkv_unit_tests PROPERTIES
   CXX_STANDARD 17
@@ -29,14 +30,19 @@ set_target_properties(lsmkv_unit_tests PROPERTIES
 add_executable(lsmkv_lock_probe unit/lock_probe.cc)
 target_link_libraries(lsmkv_lock_probe PRIVATE lsmkv::lsmkv lsmkv_build_options)
 set_target_properties(lsmkv_lock_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
-add_dependencies(lsmkv_unit_tests lsmkv_lock_probe)
-target_compile_definitions(lsmkv_unit_tests PRIVATE LSMKV_LOCK_PROBE="$<TARGET_FILE:lsmkv_lock_probe>")
+add_dependencies(lsmkv_unit_tests lsmkv_lock_probe sst_dump)
+target_compile_definitions(lsmkv_unit_tests PRIVATE
+  LSMKV_LOCK_PROBE="$<TARGET_FILE:lsmkv_lock_probe>"
+  LSMKV_SST_DUMP="$<TARGET_FILE:sst_dump>"
+)
 
 include(GoogleTest)
 gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
-  TEST_FILTER "-DB*" PROPERTIES LABELS unit)
+  TEST_FILTER "-DB*:SstDumpTest.*" PROPERTIES LABELS unit)
 gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
   TEST_FILTER "DB*" PROPERTIES LABELS integration)
+gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
+  TEST_FILTER "SstDumpTest.*" PROPERTIES LABELS unit TIMEOUT 30)
 
 add_executable(lsmkv_differential fuzz/db_differential_test.cc)
 target_include_directories(lsmkv_differential PRIVATE "${PROJECT_SOURCE_DIR}/src")
