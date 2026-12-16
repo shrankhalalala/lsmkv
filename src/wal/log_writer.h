@@ -30,13 +30,15 @@ class LogWriter {
   Status Sync();
   Status Close();
   bool failed() const noexcept { return failed_; }
+  // Caller has validated the complete logical prefix and owns serialization.
+  // Refuses any physical suffix or shorter handle.
+  static Status AtValidatedOffset(std::unique_ptr<WritableFile> file,
+                                  std::uint64_t expected_size,
+                                  std::unique_ptr<LogWriter>& output);
 
  private:
   friend class LogRecovery;
   LogWriter(std::unique_ptr<WritableFile> file, std::size_t block_offset);
-  static Status AtValidatedOffset(std::unique_ptr<WritableFile> file,
-                                  std::uint64_t expected_size,
-                                  std::unique_ptr<LogWriter>& output);
   Status Emit(RecordType type, Slice payload);
 
   std::unique_ptr<WritableFile> file_;

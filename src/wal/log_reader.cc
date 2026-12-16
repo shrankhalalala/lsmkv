@@ -96,6 +96,10 @@ Status LogReader::Read(LogRecord& output) {
   if (!opened_) {
     auto status = file_.Size(extent_);
     if (!status.ok()) return status;
+    if (prefix_end_ != 0) {
+      if (extent_ < prefix_end_) return Status::Corruption("short log prefix");
+      extent_ = prefix_end_;
+    }
     opened_ = true;
   }
 
@@ -123,7 +127,7 @@ Status LogReader::Read(LogRecord& output) {
     const std::size_t capacity = block_remaining - kHeaderSize;
     if (available < kHeaderSize) {
       if (!PlausibleShortHeader(Slice(data, available), capacity,
-                                kMaxLogicalRecordSize - assembled.size(),
+                                logical_limit_ - assembled.size(),
                                 collecting)) {
         return Status::Corruption("impossible WAL header prefix");
       }
@@ -142,7 +146,7 @@ Status LogReader::Read(LogRecord& output) {
       return Status::Corruption("invalid WAL fragment length or transition");
     }
     const bool final = type == RecordType::kFull || type == RecordType::kLast;
-    const auto logical_room = kMaxLogicalRecordSize - assembled.size();
+    const auto logical_room = logical_limit_ - assembled.size();
     if (length > logical_room || (!final && length == logical_room)) {
       return Status::Corruption("WAL logical record exceeds limit");
     }
@@ -158,7 +162,7 @@ Status LogReader::Read(LogRecord& output) {
     const auto required = assembled.size() + length;
     if (required > assembled.capacity()) {
       assembled.reserve(std::max(
-          required, std::min(kMaxLogicalRecordSize, 2 * assembled.capacity())));
+          required, std::min(logical_limit_, 2 * assembled.capacity())));
     }
     assembled.append(payload.data(), payload.size());
     Advance(kHeaderSize + length);

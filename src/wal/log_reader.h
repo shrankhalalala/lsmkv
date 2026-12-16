@@ -26,6 +26,10 @@ struct LogRecord {
 class LogReader {
  public:
   explicit LogReader(const RandomAccessFile& file) : file_(file) {}
+  // Strict bounded prefix for metadata. Physical bytes past end are unread.
+  LogReader(const RandomAccessFile& file, std::uint64_t end,
+            std::size_t logical_limit)
+      : file_(file), prefix_end_(end), logical_limit_(logical_limit) {}
   LogReader(const RandomAccessFile&&) = delete;
 
   Status Next(LogRecord& output);
@@ -39,6 +43,8 @@ class LogReader {
   void Advance(std::size_t count) noexcept;
 
   const RandomAccessFile& file_;
+  const std::uint64_t prefix_end_ = 0;
+  const std::size_t logical_limit_ = kMaxLogicalRecordSize;
   std::array<char, kBlockSize> block_;
   std::size_t block_size_ = 0;
   std::size_t in_block_ = 0;

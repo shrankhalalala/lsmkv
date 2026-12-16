@@ -11,6 +11,7 @@ add_executable(lsmkv_unit_tests
   unit/log_recovery_test.cc
   unit/log_writer_test.cc
   unit/memtable_test.cc
+  unit/metadata_test.cc
   unit/skiplist_test.cc
   unit/slice_test.cc
   unit/smoke_test.cc

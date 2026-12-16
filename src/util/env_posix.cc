@@ -218,7 +218,11 @@ class PosixEnv final : public Env {
       return ::open(path.c_str(),
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     }));
-    if (fd.get() < 0) return posix::PathError("open readable file", errno);
+    if (fd.get() < 0) {
+      const int error = errno;
+      if (error == ELOOP) return Status::InvalidArgument("symbolic link");
+      return posix::PathError("open readable file", error);
+    }
     auto status = CheckRegular(fd.get());
     if (!status.ok()) return status;
     try {
