@@ -22,6 +22,8 @@ endif()
 add_library(lsmkv STATIC
   src/db/db_impl.cc
   src/db/internal_key.cc
+  src/db/m2_db.cc
+  src/db/m2_wal.cc
   src/db/write_batch.cc
   src/memtable/memtable.cc
   src/metadata/format.cc

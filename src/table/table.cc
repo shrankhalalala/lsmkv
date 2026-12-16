@@ -321,4 +321,14 @@ Status Table::Verify(TableProperties& output) const try {
   return Status::ResourceExhausted();
 }
 
+Status Table::CheckDescriptor(std::uint64_t size, Slice largest) const {
+  if (file_size_ != size) return Status::Corruption("SSTable size mismatch");
+  auto last = index_.NewCursor();
+  auto status = last.Last();
+  if (!status.ok()) return status;
+  if (!last.Valid() || last.key() != largest)
+    return Status::Corruption("SSTable terminal separator mismatch");
+  return Status::OK();
+}
+
 }  // namespace lsmkv::table

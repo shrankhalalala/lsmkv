@@ -1,5 +1,6 @@
 add_executable(lsmkv_unit_tests
   integration/db_test.cc
+  integration/m2_db_test.cc
   integration/sst_dump_test.cc
   unit/arena_test.cc
   unit/block_test.cc

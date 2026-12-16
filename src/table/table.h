@@ -32,6 +32,9 @@ class Table : public std::enable_shared_from_this<Table> {
   [[nodiscard]] Status InternalGet(Slice user_key, SequenceNumber sequence,
                                    TableLookup& output) const;
   [[nodiscard]] Status Verify(TableProperties& output) const;
+  // Eager descriptor checks use the index's terminal separator. Verify
+  // independently checks every block and computes the actual properties.
+  [[nodiscard]] Status CheckDescriptor(std::uint64_t size, Slice largest) const;
 
  private:
   friend class TableCursor;

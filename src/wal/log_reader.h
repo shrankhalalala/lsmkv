@@ -30,11 +30,22 @@ class LogReader {
   LogReader(const RandomAccessFile& file, std::uint64_t end,
             std::size_t logical_limit)
       : file_(file), prefix_end_(end), logical_limit_(logical_limit) {}
+  // WAL segment on the original physical block grid. A caller may start
+  // at a previously validated complete logical record end.
+  LogReader(const RandomAccessFile& file, std::uint64_t begin,
+            std::uint64_t end, std::size_t logical_limit)
+      : file_(file),
+        prefix_end_(end),
+        logical_limit_(logical_limit),
+        offset_(begin),
+        last_record_end_(begin) {}
   LogReader(const RandomAccessFile&&) = delete;
 
   Status Next(LogRecord& output);
   std::uint64_t extent() const noexcept { return extent_; }
   std::uint64_t last_record_end() const noexcept { return last_record_end_; }
+  std::uint64_t position() const noexcept { return offset_; }
+  bool source_error() const noexcept { return source_error_; }
 
  private:
   Status Read(LogRecord& output);
@@ -54,6 +65,7 @@ class LogReader {
   ReadKind end_ = ReadKind::kRecord;
   bool opened_ = false;
   bool failed_ = false;
+  bool source_error_ = false;
 };
 
 }  // namespace lsmkv::wal

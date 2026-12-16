@@ -66,15 +66,18 @@ Status LogReader::Next(LogRecord& output) {
 }
 
 Status LogReader::LoadBlock() {
+  const auto within = static_cast<std::size_t>(offset_ % kBlockSize);
   const auto wanted = static_cast<std::size_t>(
-      std::min<std::uint64_t>(kBlockSize, extent_ - offset_));
+      std::min<std::uint64_t>(kBlockSize - within, extent_ - offset_));
   std::size_t actual = 0;
-  auto status = file_.ReadAt(offset_, block_.data(), wanted, actual);
-  if (!status.ok()) return status;
-  if (actual != wanted)
-    return Status::IOError("WAL extent changed during read");
-  block_size_ = actual;
-  in_block_ = 0;
+  auto status = file_.ReadAt(offset_, block_.data() + within, wanted, actual);
+  if (!status.ok() || actual != wanted) {
+    source_error_ = true;
+    return status.ok() ? Status::IOError("WAL extent changed during read")
+                       : std::move(status);
+  }
+  block_size_ = within + actual;
+  in_block_ = within;
   return Status::OK();
 }
 
@@ -95,11 +98,18 @@ Status LogReader::Read(LogRecord& output) {
   if (end_ != ReadKind::kRecord) return End(end_, output);
   if (!opened_) {
     auto status = file_.Size(extent_);
-    if (!status.ok()) return status;
+    if (!status.ok()) {
+      source_error_ = true;
+      return status;
+    }
     if (prefix_end_ != 0) {
-      if (extent_ < prefix_end_) return Status::Corruption("short log prefix");
+      if (extent_ < prefix_end_) {
+        source_error_ = true;
+        return Status::Corruption("short log prefix");
+      }
       extent_ = prefix_end_;
     }
+    if (offset_ > extent_) return Status::Corruption("invalid WAL range");
     opened_ = true;
   }
 
