@@ -14,6 +14,7 @@ add_executable(lsmkv_unit_tests
   unit/slice_test.cc
   unit/smoke_test.cc
   unit/status_test.cc
+  unit/table_test.cc
   unit/temp_directory_test.cc
   unit/write_batch_test.cc
 )

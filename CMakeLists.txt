@@ -27,6 +27,9 @@ add_library(lsmkv STATIC
   src/table/block.cc
   src/table/block_builder.cc
   src/table/block_format.cc
+  src/table/table.cc
+  src/table/table_builder.cc
+  src/table/table_format.cc
   src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc

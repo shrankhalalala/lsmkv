@@ -17,10 +17,13 @@ class Block {
  public:
   [[nodiscard]] static Status Open(Slice payload, Block& output,
                                    InternalKeyComparator comparator = {});
+  [[nodiscard]] static Status OpenIndex(Slice payload, Block& output);
   BlockCursor NewCursor() const noexcept;
 
  private:
   friend class BlockCursor;
+  static Status OpenPayload(Slice payload, Block& output,
+                            InternalKeyComparator comparator, bool index);
   std::uint32_t RestartOffset(std::uint32_t index) const noexcept;
 
   InternalKeyComparator comparator_;
@@ -43,6 +46,9 @@ class BlockCursor {
   [[nodiscard]] Status First();
   [[nodiscard]] Status Seek(const InternalKey& target);
   [[nodiscard]] Status Next();
+  [[nodiscard]] Status Last();
+  // Copies the preceding key, or clears output at the first entry.
+  [[nodiscard]] Status PreviousKey(std::string& output) const;
 
   bool Valid() const noexcept { return valid_; }
   const Status& status() const noexcept { return status_; }
@@ -58,6 +64,7 @@ class BlockCursor {
   Block block_;
   std::string key_;
   Slice value_;
+  std::size_t offset_ = 0;
   std::size_t next_ = 0;
   std::size_t shared_ = 0;
   bool valid_ = false;

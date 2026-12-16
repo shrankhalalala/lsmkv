@@ -24,10 +24,25 @@ class BlockBuilder {
   [[nodiscard]] Status Finish(std::string& output);
 
  private:
+  friend class TableBuilder;
+  struct Layout {
+    std::size_t bytes;
+    std::size_t restarts;
+    std::uint32_t span;
+    Slice last;
+    std::size_t Size() const {
+      return bytes + (restarts + 1) * kRestartWordSize;
+    }
+  };
+  Layout GetLayout() const;
+  std::size_t Measure(Layout& layout, Slice key, Slice value) const;
+  void Reset();
+
   InternalKeyComparator comparator_;
   std::uint32_t restart_interval_;
   std::uint32_t entries_since_restart_ = 0;
   bool finished_ = false;
+  bool index_ = false;
   std::string entries_;
   std::string last_key_;
   std::vector<std::uint32_t> restarts_;

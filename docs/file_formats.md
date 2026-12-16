@@ -143,7 +143,7 @@ Empty bootstrap has P=1, M=2, E=84, A=1, D=0 and W=0. SnapshotBegin and Snapshot
 
 ### SSTable v1 layout
 
-M2.1 implements raw data payload encoding, validation and seek, along with the standalone handle and five-byte trailer codecs. The data block reader receives a payload span. Callers verify its separate trailer before opening it when reading from storage. SSTable file assembly, index blocks and file geometry checks begin in M2.2.
+M2.2 implements standalone table construction and reading with the M2.1 data payload and trailer codecs. Open validates the footer, index checksum and all handle extents. Lookup and traversal verify the data blocks they load, including each loaded block's separator bounds. Full Verify reads every block. The table builder leaves file sync, close and partial-file cleanup with its caller.
 
 ```text
 data block 0 + trailer | ... | data block N-1 + trailer

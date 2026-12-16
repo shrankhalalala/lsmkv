@@ -43,9 +43,18 @@ bool DecodeEntry(Slice input, std::size_t previous_key_size,
 }  // namespace
 
 Status Block::Open(Slice payload, Block& output,
-                   InternalKeyComparator comparator) try {
+                   InternalKeyComparator comparator) {
+  return OpenPayload(payload, output, comparator, false);
+}
+
+Status Block::OpenIndex(Slice payload, Block& output) {
+  return OpenPayload(payload, output, {}, true);
+}
+
+Status Block::OpenPayload(Slice payload, Block& output,
+                          InternalKeyComparator comparator, bool index) try {
   if (payload.size() < 2 * kRestartWordSize ||
-      payload.size() > kMaxDataBlockSize) {
+      payload.size() > (index ? kMaxIndexBlockSize : kMaxDataBlockSize)) {
     return Status::Corruption();
   }
 
@@ -112,8 +121,16 @@ Status Block::Open(Slice payload, Block& output,
     key.append(entry.suffix.data(), entry.suffix.size());
     ParsedInternalKey parsed;
     if (!ParseInternalKey(Slice(key), parsed).ok() ||
-        (parsed.type == ValueType::kTypeDeletion && !entry.value.empty())) {
+        (!index && parsed.type == ValueType::kTypeDeletion &&
+         !entry.value.empty())) {
       return Status::Corruption();
+    }
+    if (index) {
+      BlockHandle handle{};
+      if (!ConsumeBlockHandle(entry.value, handle).ok() ||
+          !entry.value.empty() || handle.size == 0) {
+        return Status::Corruption();
+      }
     }
     if (!previous.empty() &&
         comparator.Compare(
@@ -155,6 +172,7 @@ BlockCursor& BlockCursor::operator=(BlockCursor&& other) noexcept {
     block_ = other.block_;
     key_ = std::move(other.key_);
     value_ = std::exchange(other.value_, Slice{});
+    offset_ = std::exchange(other.offset_, 0);
     next_ = std::exchange(other.next_, 0);
     shared_ = std::exchange(other.shared_, 0);
     valid_ = std::exchange(other.valid_, false);
@@ -196,6 +214,7 @@ Status BlockCursor::Load(std::size_t offset, bool restart) try {
   key_.append(entry.suffix.data(), entry.suffix.size());
   value_ = entry.value;
   shared_ = entry.shared;
+  offset_ = offset;
   next_ = offset + entry.size;
   valid_ = true;
   return Status::OK();
@@ -208,6 +227,41 @@ Status BlockCursor::Load(std::size_t offset, bool restart) try {
 Status BlockCursor::First() {
   if (!status_.ok()) return status_;
   return Load(0, true);
+}
+
+Status BlockCursor::Last() {
+  if (!status_.ok()) return status_;
+  if (block_.restart_count_ == 0) return Load(0, true);
+  auto status = Load(block_.RestartOffset(block_.restart_count_ - 1), true);
+  while (status.ok() && next_ < block_.entries_.size()) status = Next();
+  return status;
+}
+
+Status BlockCursor::PreviousKey(std::string& output) const try {
+  if (!Valid()) return Status::InvalidArgument();
+  if (offset_ == 0) {
+    output.clear();
+    return Status::OK();
+  }
+  std::uint32_t lower = 0;
+  auto upper = block_.restart_count_;
+  while (lower + 1 < upper) {
+    const auto middle = lower + (upper - lower) / 2;
+    if (block_.RestartOffset(middle) < offset_) {
+      lower = middle;
+    } else {
+      upper = middle;
+    }
+  }
+  auto prior = block_.NewCursor();
+  auto status = prior.Load(block_.RestartOffset(lower), true);
+  while (status.ok() && prior.next_ < offset_) status = prior.Next();
+  if (status.ok()) output = std::move(prior.key_);
+  return status;
+} catch (const std::bad_alloc&) {
+  return Status::ResourceExhausted();
+} catch (const std::length_error&) {
+  return Status::ResourceExhausted();
 }
 
 Status BlockCursor::Seek(const InternalKey& target) {

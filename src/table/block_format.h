@@ -13,6 +13,7 @@
 namespace lsmkv::table {
 
 inline constexpr std::size_t kMaxDataBlockSize = 65U << 20;
+inline constexpr std::size_t kMaxIndexBlockSize = 16U << 20;
 inline constexpr std::size_t kMaxDataValueSize = 64U << 20;
 inline constexpr std::size_t kMaxBlockKeySize =
     kMaxUserKeySize + kInternalKeyTrailerSize;
