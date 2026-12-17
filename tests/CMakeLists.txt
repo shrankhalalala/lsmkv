@@ -72,6 +72,21 @@ if(LSMKV_ENABLE_CRASH_TESTS)
   target_compile_definitions(lsmkv_crash_tests PRIVATE LSMKV_CRASH_WORKER="$<TARGET_FILE:lsmkv_crash_worker>")
   gtest_discover_tests(lsmkv_crash_tests DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS crash TIMEOUT 45)
+
+  add_executable(lsmkv_m2_crash_worker crash/m2_crash_worker.cc)
+  add_executable(lsmkv_m2_crash_tests crash/m2_crash_test.cc crash/m2_persistence_test.cc)
+  foreach(target IN ITEMS lsmkv_m2_crash_worker lsmkv_m2_crash_tests)
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(${target} PRIVATE lsmkv::lsmkv lsmkv_build_options Threads::Threads)
+    set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+  endforeach()
+  target_link_libraries(lsmkv_m2_crash_tests PRIVATE GTest::gtest_main)
+  add_dependencies(lsmkv_m2_crash_tests lsmkv_m2_crash_worker)
+  target_compile_definitions(lsmkv_m2_crash_tests PRIVATE LSMKV_M2_CRASH_WORKER="$<TARGET_FILE:lsmkv_m2_crash_worker>")
+  gtest_discover_tests(lsmkv_m2_crash_tests DISCOVERY_MODE PRE_TEST
+    NO_PRETTY_VALUES TEST_FILTER "-M2PersistenceTest.*" PROPERTIES LABELS m2-process TIMEOUT 100)
+  gtest_discover_tests(lsmkv_m2_crash_tests DISCOVERY_MODE PRE_TEST
+    TEST_FILTER "M2PersistenceTest.*" PROPERTIES LABELS m2-model TIMEOUT 90)
 endif()
 
 add_executable(lsmkv_reference_model_tests fuzz/reference_model_test.cc)

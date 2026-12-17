@@ -1114,3 +1114,18 @@ The live handle reuses M2.5 recovery, serializes writes and metadata publication
 ### Independent assessment and closure
 
 **ACCEPTED.** The review reproduced the earlier empty-arena preparation defect and confirmed the final correction. A new regression verifies that failure on a later rollover output preserves the sealed WAL and prevents partial SSTable authority. The independent final-source matrix passed 251 tests in each of ten configurations, including 170 total M1 process-crash executions. Six private and six public final-source million-call Release runs passed. The private runs each completed 26 rotations, 26 flushes, five reopens, and full verification of all 26 SSTables. The native probe verified the five 54 MiB versions across two files before flush, after flush and after reopen. Public Open remains on M1. M2.7 requires separate authorization. [Independent assessment and reproduction commands](m2-6-assessment.md)
+
+
+## M2.7 · Private crash and fault qualification
+
+Resumed from accepted M2.6 `8be1ca60f037719616ea11e15fa6cb91b4484fd4` and the verified 439-test Debug handoff. The existing process harness remains in place. This phase adds a persistence journal with separate byte, extent and namespace outcomes, verifies a rebooted sealed generation before admitting later writes, and checks the published M1 fixture independently. No engine source, public API, wire format or phase gate changed.
+
+**READY FOR INDEPENDENT ASSESSMENT.** The pre-remediation source passed 448 tests in each of ten configurations, with zero failures, skips, compiler warnings or sanitizer findings. The matrix includes 1,890 private M2 process cases, 170 public M1 process cases and 80 persistence-model test executions. All twelve Release million-call workloads passed on that digest. Each private run completed 26 rotations, 26 flushes, five reopens and verification of all 26 SSTables. [Exact commands, crash matrix and results](m2-7-implementation.md#final-platform-matrix)
+
+### Readiness remediation
+
+**READY FOR MILESTONE CLOSURE.** Both P2 findings are resolved. The modeled WAL retirement regression verifies the old and updated values, tombstone and companion write with both durable WAL bindings. Crash controllers and verifiers now share the actual database fixture through reaping and preserve it if the child's exit status cannot be confirmed. The corrected test-only source passed 216 tests each in native Debug and Release and 32 each in native ASan+UBSan, native TSan, Ubuntu ARM64 Debug and emulated x86-64 Debug. The earlier matrix and million-call runs are retained under their original source digest. Production storage semantics, formats and the public M1 Open path remain unchanged. [Remediation and corrected-source evidence](m2-7-readiness-review.md#p2-remediation)
+
+### Formal local closure
+
+**ACCEPTED FOR LOCAL MILESTONE CLOSURE.** The owner accepts the original matrix and differential results on their recorded digest and the 560 targeted passes on the corrected digest. The complete original matrix was not independently repeated on the corrected source. Full final-source qualification remains mandatory before M2 publication. Physical power-loss durability remains unverified, native x86-64 execution remains unavailable, and coherent rollback remains outside the independently detectable failure model. Public Open remains on M1. [Closure assessment and qualification exception](m2-7-assessment.md)
