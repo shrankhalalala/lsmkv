@@ -11,4 +11,6 @@ Milestone 0 integrates Google Benchmark in the Release build. Benchmark workload
 
 ## Results
 
-No benchmark results have been collected.
+### M2.6 private lifecycle sanity probes
+
+Native macOS ARM64 Release probes used isolated databases, 8 KiB values and a 1 MiB write buffer. The 120 synchronized writes averaged 19.145 ms per call and the 2,000 asynchronous writes averaged 0.478 ms per call. The measurements include foreground admission waits. They come from different workloads and concurrent test activity. A separate five-version rollover probe produced two verified SSTables and peaked at 455,360,512 bytes of RSS. The local observations are preliminary and provide no external-engine comparison. [Reproduction and workload results](m2-6-implementation.md#supplemental-native-observations)

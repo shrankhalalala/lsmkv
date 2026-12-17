@@ -4,13 +4,32 @@
 #include <new>
 #include <utility>
 
+#include "util/posix_io.h"
 #include "wal/log_reader.h"
 
 namespace lsmkv::wal {
 
-LogWriter::LogWriter(std::unique_ptr<WritableFile> file,
-                     std::size_t block_offset)
-    : file_(std::move(file)), block_offset_(block_offset) {}
+Status RecordEnd(std::uint64_t start, std::size_t bytes,
+                 std::uint64_t& output) {
+  if (bytes > kMaxLogicalRecordSize) return Status::InvalidArgument();
+  auto end = start;
+  for (;;) {
+    const auto room = kBlockSize - static_cast<std::size_t>(end % kBlockSize);
+    const auto fragment =
+        room < kHeaderSize ? 0 : std::min(bytes, room - kHeaderSize);
+    const auto step = room < kHeaderSize ? room : kHeaderSize + fragment;
+    if (end > posix::kMaxOffset || step > posix::kMaxOffset - end)
+      return Status::ResourceExhausted();
+    end += step;
+    bytes -= fragment;
+    if (room >= kHeaderSize && bytes == 0) break;
+  }
+  output = end;
+  return Status::OK();
+}
+
+LogWriter::LogWriter(std::unique_ptr<WritableFile> file, std::uint64_t extent)
+    : file_(std::move(file)), extent_(extent) {}
 
 Status LogWriter::Create(std::unique_ptr<WritableFile> file,
                          std::unique_ptr<LogWriter>& output) {
@@ -49,8 +68,7 @@ Status LogWriter::AtValidatedOffset(std::unique_ptr<WritableFile> file,
   if (actual != expected_size)
     return Status::IOError("WAL extent differs from validated offset");
   try {
-    output.reset(new LogWriter(std::move(file),
-                               static_cast<std::size_t>(actual % kBlockSize)));
+    output.reset(new LogWriter(std::move(file), actual));
   } catch (const std::bad_alloc&) {
     return Status::ResourceExhausted();
   }
@@ -67,16 +85,19 @@ Status LogWriter::Emit(RecordType type, Slice payload) {
     failed_ = true;
     return status;
   }
-  block_offset_ += kHeaderSize + payload.size();
+  extent_ += kHeaderSize + payload.size();
   return Status::OK();
 }
 
 Status LogWriter::Append(Slice record) {
   if (!file_ || failed_) return Status::IOError("WAL writer unavailable");
-  if (record.size() > kMaxLogicalRecordSize) return Status::InvalidArgument();
+  std::uint64_t end = 0;
+  auto predicted = PredictEnd(record.size(), end);
+  if (!predicted.ok()) return predicted;
   bool beginning = true;
   do {
-    const auto leftover = kBlockSize - block_offset_;
+    const auto leftover =
+        kBlockSize - static_cast<std::size_t>(extent_ % kBlockSize);
     if (leftover < kHeaderSize) {
       if (leftover != 0) {
         constexpr char padding[kHeaderSize - 1] = {};
@@ -86,10 +107,12 @@ Status LogWriter::Append(Slice record) {
           return status;
         }
       }
-      block_offset_ = 0;
+      extent_ += leftover;
     }
     const auto bytes =
-        std::min(record.size(), kBlockSize - block_offset_ - kHeaderSize);
+        std::min(record.size(),
+                 kBlockSize - static_cast<std::size_t>(extent_ % kBlockSize) -
+                     kHeaderSize);
     const bool ending = bytes == record.size();
     const auto type = beginning
                           ? (ending ? RecordType::kFull : RecordType::kFirst)
@@ -102,6 +125,21 @@ Status LogWriter::Append(Slice record) {
     beginning = false;
   } while (!record.empty());
   return Status::OK();
+}
+
+Status LogWriter::PredictEnd(std::size_t bytes, std::uint64_t& output) const {
+  return RecordEnd(extent_, bytes, output);
+}
+
+Status LogWriter::AppendChecked(Slice record, std::uint64_t expected_end) {
+  auto status = Append(record);
+  if (!status.ok()) return status;
+  std::uint64_t actual = 0;
+  status = file_->Size(actual);
+  if (status.ok() && (actual != expected_end || extent_ != expected_end))
+    status = Status::IOError("WAL append endpoint mismatch");
+  if (!status.ok()) failed_ = true;
+  return status;
 }
 
 Status LogWriter::Sync() {

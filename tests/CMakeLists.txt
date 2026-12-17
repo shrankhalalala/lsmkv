@@ -40,11 +40,19 @@ target_compile_definitions(lsmkv_unit_tests PRIVATE
 
 include(GoogleTest)
 gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
-  TEST_FILTER "-DB*:SstDumpTest.*" PROPERTIES LABELS unit)
+  TEST_FILTER "-DB*:SstDumpTest.*:M2LifecycleTest.*" PROPERTIES LABELS unit)
 gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
   TEST_FILTER "DB*" PROPERTIES LABELS integration)
 gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
   TEST_FILTER "SstDumpTest.*" PROPERTIES LABELS unit TIMEOUT 30)
+
+gtest_discover_tests(lsmkv_unit_tests DISCOVERY_MODE PRE_TEST
+  TEST_FILTER "M2LifecycleTest.*" PROPERTIES LABELS m2-lifecycle TIMEOUT 45)
+
+add_executable(lsmkv_m2_differential fuzz/m2_differential_test.cc)
+target_include_directories(lsmkv_m2_differential PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(lsmkv_m2_differential PRIVATE lsmkv::lsmkv lsmkv_build_options)
+set_target_properties(lsmkv_m2_differential PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 
 add_executable(lsmkv_differential fuzz/db_differential_test.cc)
 target_include_directories(lsmkv_differential PRIVATE "${PROJECT_SOURCE_DIR}/src")
@@ -80,4 +88,9 @@ foreach(seed IN ITEMS 1103 84589)
   add_test(NAME Differential_tier10k_${seed}
     COMMAND lsmkv_differential --tier 10k --seed ${seed})
   set_tests_properties(Differential_tier10k_${seed} PROPERTIES LABELS fuzz TIMEOUT 60)
+  add_test(NAME M2LifecycleDifferential_10k_${seed}
+    COMMAND lsmkv_m2_differential ${seed} 10000)
+  # Native TSan can spend over two minutes on the on-disk read and reopen
+  # workload under contention. Keep the same operations and assertions.
+  set_tests_properties(M2LifecycleDifferential_10k_${seed} PROPERTIES LABELS m2-lifecycle TIMEOUT 240)
 endforeach()

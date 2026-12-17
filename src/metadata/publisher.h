@@ -43,6 +43,31 @@ class Publisher {
   Status ClearRootStaging();
   Status PublishSnapshot(FileId manifest, const Version& version,
                          SequenceNumber durable, std::uint64_t wal_end);
+  class Prepared {
+   public:
+    Prepared() = default;
+    Prepared(const Prepared&) = delete;
+    Prepared& operator=(const Prepared&) = delete;
+
+   private:
+    friend class Publisher;
+    const Publisher* owner_ = nullptr;
+    Root prior_;
+    Root next_;
+    VersionPin version_;
+    std::string current_;
+    std::string guard_;
+    std::string manifest_;
+    std::string record_;
+  };
+
+  // Prepare checked offsets, allocations and bytes before touching a WAL.
+  // Publish only after the corresponding dependency barriers, with no other
+  // publication between these calls.
+  Status PrepareFence(SequenceNumber durable, std::uint64_t wal_end,
+                      Prepared& output) const;
+  Status PrepareRotate(const Rotate& rotate, Prepared& output) const;
+  Status PublishPrepared(Prepared& prepared);
   Status PublishFence(SequenceNumber durable, std::uint64_t wal_end);
   Status PublishRotate(const Rotate& rotate);
   Status PublishFlush(const Flush& flush);
@@ -54,8 +79,8 @@ class Publisher {
   Status Replace(const std::string& temp, const std::string& final,
                  Slice bytes);
   Status Finish(Root next, VersionPin version, Slice current, Slice guard);
-  Status PublishEdit(VersionPin version, const Rotate* rotate,
-                     const Flush* flush);
+  Status PrepareRoot(Root next, VersionPin version, Prepared& output) const;
+  Status PublishEdit(VersionPin version, const Flush& flush);
 
   Env& env_;
   std::string directory_;

@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/write_batch_internal.h"
 #include "table/table.h"
 #include "util/env_internal.h"
 
@@ -285,11 +286,29 @@ Status ReadMem(const MemTable* table, Slice key, SequenceNumber captured,
 
 }  // namespace
 
-RecoveredDB::RecoveredDB(Env& env, std::string directory)
-    : env_(env), directory_(std::move(directory)) {}
+RecoveredDB::RecoveredDB(const Options& options, std::string directory,
+                         LifecycleHooks hooks)
+    : env_(*options.env),
+      directory_(std::move(directory)),
+      threshold_(options.write_buffer_size),
+      table_options_{options.block_size, static_cast<std::uint32_t>(
+                                             options.block_restart_interval)},
+      hooks_(hooks) {}
 
 Status RecoveredDB::Open(const Options& options, const std::string& path,
-                         std::unique_ptr<RecoveredDB>& output) try {
+                         std::unique_ptr<RecoveredDB>& output) {
+  return OpenImpl(options, path, output, false, {});
+}
+
+Status RecoveredDB::OpenLive(const Options& options, const std::string& path,
+                             std::unique_ptr<RecoveredDB>& output,
+                             LifecycleHooks hooks) {
+  return OpenImpl(options, path, output, true, hooks);
+}
+
+Status RecoveredDB::OpenImpl(const Options& options, const std::string& path,
+                             std::unique_ptr<RecoveredDB>& output, bool live,
+                             LifecycleHooks hooks) try {
   if (!options.env || path.empty() || path.find('\0') != std::string::npos ||
       options.write_buffer_size == 0 || options.block_size == 0 ||
       options.block_size > table::kMaxBlockTarget ||
@@ -305,7 +324,7 @@ Status RecoveredDB::Open(const Options& options, const std::string& path,
     resolved = std::filesystem::absolute(resolved).string();
   }
   auto candidate = std::unique_ptr<RecoveredDB>(
-      new RecoveredDB(*options.env, std::move(resolved)));
+      new RecoveredDB(options, std::move(resolved), hooks));
   auto& env = candidate->env_;
   const auto& directory = candidate->directory_;
   Layout layout = Layout::kFresh;
@@ -350,7 +369,9 @@ Status RecoveredDB::Open(const Options& options, const std::string& path,
     auto sealed = std::make_shared<MemTable>();
     status = ReplaySealed(env, directory, snapshot, *sealed);
     if (!status.ok()) return status;
-    candidate->sealed_ = std::move(sealed);
+    status = sealed->Freeze();
+    if (!status.ok()) return status;
+    candidate->view_.sealed = std::move(sealed);
   }
 
   std::string wal_name;
@@ -377,7 +398,15 @@ Status RecoveredDB::Open(const Options& options, const std::string& path,
   }
   if (!status.ok()) return status;
   status = SyncRecoveredWal(*wal, candidate->wal_);
-  if (status.ok()) status = wal->Close();
+  if (!status.ok()) return status;
+  if (live) {
+    const auto& plan = candidate->wal_;
+    const auto retained = plan.discarded.ok() ? plan.physical : plan.batch_end;
+    status = wal::LogWriter::AtValidatedOffset(std::move(wal), retained,
+                                               candidate->writer_);
+  } else {
+    status = wal->Close();
+  }
   if (!status.ok()) return status;
   if (!rooted) {
     status = env.SyncDir(directory);
@@ -391,9 +420,17 @@ Status RecoveredDB::Open(const Options& options, const std::string& path,
   }
   if (!status.ok()) return status;
 
-  candidate->active_ = std::move(active);
-  candidate->authority_ = publisher->authority();
+  candidate->replay_memory_ =
+      active->MemoryUsage() +
+      (candidate->view_.sealed ? candidate->view_.sealed->MemoryUsage() : 0);
+  candidate->view_.active = std::move(active);
+  candidate->view_.authority = publisher->authority();
+  candidate->view_.committed = candidate->wal_.sequence;
   if (rooted) candidate->cleanup_ = Cleanup(env, directory, cleanup);
+  if (live) {
+    candidate->publisher_ = std::move(publisher);
+    candidate->worker_ = std::thread(&RecoveredDB::Worker, candidate.get());
+  }
   output = std::move(candidate);
   return Status::OK();
 } catch (const std::bad_alloc&) {
@@ -410,23 +447,50 @@ Status RecoveredDB::Open(const Options& options, const std::string& path,
   return Status::IOError();
 }
 
+RecoveredDB::ReadView RecoveredDB::Capture() const {
+  const std::lock_guard<std::mutex> lock(state_mu_);
+  return view_;
+}
+
+SequenceNumber RecoveredDB::committed() const { return Capture().committed; }
+
+metadata::Authority RecoveredDB::authority() const {
+  return Capture().authority;
+}
+
+Status RecoveredDB::cleanup_status() const {
+  const std::lock_guard<std::mutex> lock(writer_mu_);
+  return cleanup_;
+}
+
 Status RecoveredDB::Get(const ReadOptions& options, Slice key,
                         std::string& value) const {
   if (options.snapshot)
     return Status::NotSupported("public snapshots are unavailable");
-  return GetAt(key, committed(), value);
+  const auto view = Capture();
+  return Read(view, key, view.committed, value);
 }
 
 Status RecoveredDB::GetAt(Slice key, SequenceNumber captured,
-                          std::string& value) const try {
-  if (key.size() > kMaxUserKeySize || captured > committed())
+                          std::string& value) const {
+  return Read(Capture(), key, captured, value);
+}
+
+Status RecoveredDB::Read(const ReadView& view, Slice key,
+                         SequenceNumber captured, std::string& value) const
+    try {
+  if (!view.active) return Status::IOError("database is closed");
+  if (key.size() > kMaxUserKeySize || captured > view.committed)
     return Status::InvalidArgument();
+  Observe(LifecycleHooks::Stage::kReadCaptured);
   bool found = false;
-  auto status = ReadMem(active_.get(), key, captured, value, found);
+  auto status = ReadMem(view.active.get(), key, captured, value, found);
+  if (found) Observe(LifecycleHooks::Stage::kReadActive);
   if (!status.ok() || found) return status;
-  status = ReadMem(sealed_.get(), key, captured, value, found);
+  status = ReadMem(view.sealed.get(), key, captured, value, found);
+  if (found) Observe(LifecycleHooks::Stage::kReadSealed);
   if (!status.ok() || found) return status;
-  const auto& files = authority_.version->tables;
+  const auto& files = view.authority.version->tables;
   auto end = files.size();
   while (end != 0) {
     auto begin = end - 1;
@@ -450,6 +514,7 @@ Status RecoveredDB::GetAt(Slice key, SequenceNumber captured,
                    ? Status::Corruption("referenced SSTable disappeared")
                    : std::move(status);
       if (result.kind == table::TableLookupKind::kMissing) continue;
+      Observe(LifecycleHooks::Stage::kReadTable);
       if (result.kind == table::TableLookupKind::kTombstone)
         return Status::NotFound();
       value.swap(result.value);
@@ -466,8 +531,377 @@ Status RecoveredDB::GetAt(Slice key, SequenceNumber captured,
   return Status::IOError();
 }
 
-std::size_t RecoveredDB::replay_memory() const noexcept {
-  return active_->MemoryUsage() + (sealed_ ? sealed_->MemoryUsage() : 0);
+void RecoveredDB::Observe(LifecycleHooks::Stage stage,
+                          std::size_t count) const noexcept {
+  if (hooks_.observe) hooks_.observe(hooks_.context, stage, count);
 }
+
+void RecoveredDB::ObserveLink(void* db, std::size_t count) noexcept {
+  static_cast<RecoveredDB*>(db)->Observe(LifecycleHooks::Stage::kLinked, count);
+}
+
+bool RecoveredDB::NeedsRotation() const noexcept {
+  return view_.committed > view_.authority.version->seed() &&
+         view_.active->MemoryUsage() >= threshold_;
+}
+
+Status RecoveredDB::Latch(Status status) {
+  if (terminal_.ok()) terminal_ = std::move(status);
+  changed_.notify_all();
+  return terminal_;
+}
+
+Status RecoveredDB::Put(const WriteOptions& options, Slice key, Slice value) {
+  WriteBatch batch;
+  batch.Put(key, value);
+  return Write(options, batch);
+}
+
+Status RecoveredDB::Delete(const WriteOptions& options, Slice key) {
+  WriteBatch batch;
+  batch.Delete(key);
+  return Write(options, batch);
+}
+
+Status RecoveredDB::Write(const WriteOptions& options,
+                          const WriteBatch& batch) try {
+  std::unique_lock<std::mutex> lock(writer_mu_);
+  auto status = WriteBatchAccess::Validate(batch);
+  if (!status.ok()) return status;
+  if (!terminal_.ok()) return terminal_;
+  if (!publisher_ || stopping_) return Status::IOError("M2 writer unavailable");
+  const auto count = WriteBatchAccess::Count(batch);
+  if (count == 0) return Status::OK();
+  while (terminal_.ok() && !stopping_ && NeedsRotation()) {
+    Observe(LifecycleHooks::Stage::kWaiting);
+    changed_.wait(lock);
+  }
+  if (!terminal_.ok()) return terminal_;
+  if (stopping_) return Status::IOError("M2 writer stopping");
+
+  SequenceRange range;
+  status = ReserveSequenceRange(view_.committed, count, range);
+  if (!status.ok()) return status;
+  std::string record;
+  status = WriteBatchAccess::Encode(batch, range.first, record);
+  if (!status.ok()) return status;
+  std::uint64_t end = 0;
+  status = writer_->PredictEnd(record.size(), end);
+  if (!status.ok()) return status;
+  Publisher::Prepared fence;
+  if (options.sync) {
+    status = publisher_->PrepareFence(range.last, end, fence);
+    if (!status.ok()) return status;
+  }
+
+  // Discard empty arenas inflated by failed preparation. Existing readers
+  // retain their old (empty) pin until they finish.
+  if (view_.committed == view_.authority.version->seed() &&
+      view_.active->MemoryUsage() != 0) {
+    auto fresh = std::make_shared<MemTable>();
+    {
+      const std::lock_guard<std::mutex> state(state_mu_);
+      fresh.swap(view_.active);
+    }
+  }
+  DecodedBatch decoded;
+  status = DecodeWriteBatch(Slice(record), decoded);
+  if (!status.ok()) return status;
+  MemTable::PreparedBatch prepared;
+  status = view_.active->PrepareBatch(decoded, prepared,
+                                      hooks_.fail_preparation, hooks_.context);
+  changed_.notify_all();  // A failed preparation can retain arena allocations.
+  if (!status.ok()) return status;
+  Observe(LifecycleHooks::Stage::kPrepared);
+
+  // Hold writer serialization through the exception guards. A thrown Env
+  // operation can have already performed its side effect.
+  try {
+    status = writer_->AppendChecked(Slice(record), end);
+    if (status.ok() && options.sync) status = writer_->Sync();
+    if (status.ok() && options.sync)
+      status = publisher_->PublishPrepared(fence);
+    if (!status.ok()) return Latch(std::move(status));
+
+    view_.active->PublishPreparedBatch(prepared, ObserveLink, this);
+    Observe(LifecycleHooks::Stage::kBeforeCommit);
+    {
+      const std::lock_guard<std::mutex> state(state_mu_);
+      view_.committed = range.last;
+      if (options.sync) view_.authority.root = publisher_->authority().root;
+    }
+    changed_.notify_all();
+    return Status::OK();
+  } catch (const std::bad_alloc&) {
+    return Latch(Status::ResourceExhausted());
+  } catch (const std::length_error&) {
+    return Latch(Status::ResourceExhausted());
+  } catch (...) {
+    return Latch(Status::IOError());
+  }
+} catch (const std::bad_alloc&) {
+  return Status::ResourceExhausted();
+} catch (const std::length_error&) {
+  return Status::ResourceExhausted();
+} catch (...) {
+  return Status::IOError();
+}
+
+Status RecoveredDB::Rotate() {
+  const auto& old = *view_.authority.version;
+  FileNumbers numbers(old.next);
+  FileId id = 0;
+  auto status = numbers.Reserve(id);
+  if (!status.ok()) return status;
+  auto fresh = std::make_shared<MemTable>();
+  Publisher::Prepared publication;
+  status = publisher_->PrepareRotate(
+      {old.active, id, view_.committed, numbers.floor()}, publication);
+  std::string name;
+  if (status.ok()) status = FileName(FileKind::kWal, id, name);
+  if (!status.ok()) return status;
+  const auto path = Path(directory_, name);
+
+  status = writer_->Sync();
+  if (status.ok()) status = writer_->Close();
+  std::unique_ptr<WritableFile> file;
+  if (status.ok())
+    status = env_.NewWritableFile(path, WriteMode::kCreateExclusive, file);
+  std::unique_ptr<wal::LogWriter> replacement;
+  if (status.ok())
+    status = wal::LogWriter::Create(std::move(file), replacement);
+  if (status.ok()) status = replacement->Sync();
+  if (status.ok()) status = env_.SyncDir(directory_);
+  if (status.ok()) status = publisher_->PublishPrepared(publication);
+  if (!status.ok()) return status;
+
+  // No outstanding prepared nodes can exist while the worker holds writer_mu_.
+  status = view_.active->Freeze();
+  if (!status.ok()) return status;
+  writer_ = std::move(replacement);
+  auto authority = publisher_->authority();
+  {
+    const std::lock_guard<std::mutex> state(state_mu_);
+    view_.sealed = std::move(view_.active);
+    view_.active = std::move(fresh);
+    std::swap(view_.authority, authority);
+  }
+  changed_.notify_all();
+  return Status::OK();
+}
+
+Status RecoveredDB::BuildTables(const MemTable& frozen, SequenceNumber first,
+                                metadata::Flush& edit) {
+  MemTable::FrozenCursor cursor;
+  auto status = frozen.Traverse(cursor);
+  if (!status.ok()) return status;
+  if (!cursor.Valid()) return Status::Corruption("sealed MemTable is empty");
+  MemTableRecord record;
+  status = cursor.Next(record);
+  if (!status.ok()) return status;
+  FileNumbers numbers(edit.next);
+  bool more = true;
+  while (more) {
+    {
+      const std::lock_guard<std::mutex> lock(writer_mu_);
+      if (stopping_ || !terminal_.ok()) return Status::OK();
+    }
+    FileId id = 0;
+    std::string temporary, final;
+    status = numbers.Reserve(id);
+    if (status.ok()) status = FileName(FileKind::kTableTemp, id, temporary);
+    if (status.ok()) status = FileName(FileKind::kTable, id, final);
+    if (!status.ok()) return status;
+    const auto stage = Path(directory_, temporary);
+    const auto installed = Path(directory_, final);
+    std::unique_ptr<WritableFile> file;
+    status = env_.NewWritableFile(stage, WriteMode::kCreateExclusive, file);
+    if (!status.ok()) return status;
+    std::unique_ptr<table::TableBuilder> builder;
+    status = table::TableBuilder::Create(*file, table_options_, builder);
+    if (!status.ok()) return status;
+    while (more) {
+      table::TableAddResult result;
+      status = builder->Add(record.internal_key, record.value, result);
+      if (!status.ok()) return status;
+      if (result == table::TableAddResult::kFull) break;
+      more = cursor.Valid();
+      if (more) {
+        status = cursor.Next(record);
+        if (!status.ok()) return status;
+      }
+    }
+    table::TableProperties properties;
+    status = builder->Finish(properties);
+    if (!status.ok()) return status;
+    builder.reset();
+    std::uint64_t size = 0;
+    status = file->Size(size);
+    if (!status.ok()) return status;
+    if (size != properties.file_size)
+      return Status::IOError("flush output extent mismatch");
+    edit.tables.push_back({id, size, first, edit.through, properties.entries,
+                           properties.min_sequence, properties.max_sequence,
+                           std::move(properties.smallest),
+                           std::move(properties.largest)});
+    status = file->Sync();
+    if (status.ok()) status = file->Close();
+    std::vector<std::string> names;
+    if (status.ok()) status = env_.GetChildren(directory_, names);
+    if (status.ok() && Has(names, final))
+      return Status::Corruption("flush output name is occupied");
+    if (!status.ok()) return status;
+    {
+      // Streaming and file Sync are independent of the writer. Namespace
+      // publication is serialized so a latched write failure can stop it.
+      const std::lock_guard<std::mutex> lock(writer_mu_);
+      if (stopping_ || !terminal_.ok()) return Status::OK();
+      try {
+        status = env_.Rename(stage, installed);
+      } catch (const std::bad_alloc&) {
+        status = Status::ResourceExhausted();
+      } catch (const std::length_error&) {
+        status = Status::ResourceExhausted();
+      } catch (...) {
+        status = Status::IOError();
+      }
+      if (!status.ok()) return Latch(std::move(status));
+    }
+  }
+  edit.next = numbers.floor();
+  return Status::OK();
+}
+
+void RecoveredDB::Retire(const std::string& path) noexcept {
+  Status removed;
+  Status synced;
+  try {
+    removed = env_.DeleteFile(path);
+  } catch (...) {
+    removed = Status::IOError();
+  }
+  // Even an unsuccessful return may have removed the name.
+  try {
+    synced = env_.SyncDir(directory_);
+  } catch (...) {
+    synced = Status::IOError();
+  }
+  if (cleanup_.ok() && !removed.ok() && !removed.IsNotFound())
+    cleanup_ = std::move(removed);
+  if (cleanup_.ok() && !synced.ok()) cleanup_ = std::move(synced);
+}
+
+void RecoveredDB::Worker() noexcept {
+  std::unique_lock<std::mutex> lock(writer_mu_);
+  try {
+    for (;;) {
+      changed_.wait(lock, [&] {
+        return stopping_ || !terminal_.ok() || view_.sealed || NeedsRotation();
+      });
+      if (stopping_ || !terminal_.ok()) return;
+
+      if (!view_.sealed) {
+        auto status = Rotate();
+        if (!status.ok()) {
+          Latch(std::move(status));
+          return;
+        }
+        Observe(LifecycleHooks::Stage::kRotated);
+      }
+      auto frozen = view_.sealed;
+      const auto& version = *view_.authority.version;
+      const auto first = version.flushed + 1;
+      metadata::Flush edit{
+          version.sealed, version.active, version.through, version.next, {}};
+      std::string name;
+      auto status = FileName(FileKind::kWal, edit.sealed, name);
+      if (!status.ok()) {
+        Latch(std::move(status));
+        return;
+      }
+      const auto retired = Path(directory_, name);
+
+      lock.unlock();
+      try {
+        Observe(LifecycleHooks::Stage::kBeforeBuild);
+        status = BuildTables(*frozen, first, edit);
+        Observe(LifecycleHooks::Stage::kBeforeInstall);
+      } catch (const std::bad_alloc&) {
+        status = Status::ResourceExhausted();
+      } catch (const std::length_error&) {
+        status = Status::ResourceExhausted();
+      } catch (...) {
+        status = Status::IOError();
+      }
+      lock.lock();
+      if (stopping_ || !terminal_.ok()) return;
+      if (!status.ok()) {
+        Latch(std::move(status));
+        return;
+      }
+
+      status = env_.SyncDir(directory_);
+      if (status.ok()) status = publisher_->PublishFlush(edit);
+      if (!status.ok()) {
+        Latch(std::move(status));
+        return;
+      }
+      auto authority = publisher_->authority();
+      {
+        const std::lock_guard<std::mutex> state(state_mu_);
+        view_.sealed.reset();  // frozen holds a pin until outside this lock.
+        std::swap(view_.authority, authority);
+      }
+      Observe(LifecycleHooks::Stage::kInstalled);
+      changed_.notify_all();
+      Retire(retired);
+    }
+  } catch (const std::bad_alloc&) {
+    if (terminal_.ok()) terminal_ = Status::ResourceExhausted();
+  } catch (const std::length_error&) {
+    if (terminal_.ok()) terminal_ = Status::ResourceExhausted();
+  } catch (...) {
+    if (terminal_.ok()) terminal_ = Status::IOError();
+  }
+  changed_.notify_all();
+}
+
+Status RecoveredDB::WaitForFlush(SequenceNumber through) {
+  std::unique_lock<std::mutex> lock(writer_mu_);
+  if (!publisher_ || through > view_.committed)
+    return Status::InvalidArgument();
+  changed_.wait(lock, [&] {
+    return stopping_ || !terminal_.ok() ||
+           view_.authority.version->flushed >= through;
+  });
+  if (view_.authority.version->flushed >= through) return Status::OK();
+  return terminal_.ok() ? Status::IOError("M2 writer stopping") : terminal_;
+}
+
+Status RecoveredDB::Close() noexcept {
+  {
+    const std::lock_guard<std::mutex> lock(writer_mu_);
+    if (stopping_) return Status::OK();
+    stopping_ = true;
+    Observe(LifecycleHooks::Stage::kStopping);
+    changed_.notify_all();
+  }
+  if (worker_.joinable()) worker_.join();
+  Status status;
+  if (writer_) {
+    try {
+      status = writer_->Close();
+    } catch (...) {
+      status = Status::IOError();
+    }
+    writer_.reset();
+  }
+  publisher_.reset();
+  view_ = {};
+  lock_.reset();
+  return status;
+}
+
+RecoveredDB::~RecoveredDB() noexcept { static_cast<void>(Close()); }
 
 }  // namespace lsmkv::m2

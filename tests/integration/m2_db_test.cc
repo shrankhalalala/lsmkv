@@ -1,10 +1,15 @@
 #include "db/m2_db.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <random>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -928,6 +933,9 @@ class RecoveryFaultEnv final : public Env {
   std::string fail_action;
   bool after = false;
   bool check_m1_lock = false;
+  bool throw_on_failure = false;
+  enum class ShortWrite { kNone, kZero, kPrefix };
+  ShortWrite short_write = ShortWrite::kNone;
   bool source_corruption = false;
   bool source_short_read = false;
   unsigned fail_on_match = 1;
@@ -939,9 +947,16 @@ class RecoveryFaultEnv final : public Env {
   Status Call(const std::string& action, Fn fn) {
     actions.push_back(action);
     const bool fail = action == fail_action && ++matches == fail_on_match;
-    if (fail && !after) return Status::IOError("injected before");
+    if (fail && !after) {
+      if (throw_on_failure) throw std::runtime_error("injected before");
+      return Status::IOError("injected before");
+    }
     auto status = fn();
-    return fail && status.ok() ? Status::IOError("injected after") : status;
+    if (fail && status.ok()) {
+      if (throw_on_failure) throw std::runtime_error("injected after");
+      return Status::IOError("injected after");
+    }
+    return status;
   }
 
   template <class Interface>
@@ -986,8 +1001,12 @@ class RecoveryFaultEnv final : public Env {
    public:
     using Handle::Handle;
     Status Append(Slice bytes) override {
-      return owner_.Call("write " + name_,
-                         [&] { return file_->Append(bytes); });
+      return owner_.Call("write " + name_, [&] {
+        if (owner_.short_write == ShortWrite::kZero) return Status::OK();
+        if (owner_.short_write == ShortWrite::kPrefix)
+          return file_->Append(Slice(bytes.data(), bytes.size() / 2));
+        return file_->Append(bytes);
+      });
     }
     Status Sync() override {
       return owner_.Call("sync " + name_, [&] { return file_->Sync(); });
@@ -1236,6 +1255,755 @@ TEST(M2FaultTest, CleanupWaitsForSuccessfulFinalGuardBarrier) {
       EXPECT_EQ(ReadFile(*f.mem, "/db/000006.log"), selected_sealed);
       EXPECT_EQ(ReadFile(*f.mem, "/db/unknown"), "retain");
       EXPECT_EQ(env.live_handles, 0);
+    }
+  }
+}
+
+using Stage = LifecycleHooks::Stage;
+
+class StageGate {
+ public:
+  explicit StageGate(Stage pause, std::size_t count = 0)
+      : pause_(pause), count_(count) {}
+
+  LifecycleHooks Hooks() { return {Observe, nullptr, this}; }
+
+  bool Wait(Stage stage, unsigned count = 1) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return changed_.wait_for(lock, std::chrono::seconds(10),
+                             [&] { return seen_[Index(stage)] >= count; });
+  }
+
+  void Release() {
+    const std::lock_guard<std::mutex> lock(mu_);
+    released_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  static std::size_t Index(Stage stage) {
+    return static_cast<std::size_t>(stage);
+  }
+  static void Observe(void* context, Stage stage, std::size_t count) noexcept {
+    auto& self = *static_cast<StageGate*>(context);
+    std::unique_lock<std::mutex> lock(self.mu_);
+    const auto visits = ++self.seen_[Index(stage)];
+    self.changed_.notify_all();
+    if (stage == self.pause_ && visits == 1 && count == self.count_)
+      self.changed_.wait(lock, [&] { return self.released_; });
+  }
+
+  Stage pause_;
+  std::size_t count_;
+  std::mutex mu_;
+  std::condition_variable changed_;
+  bool released_ = false;
+  std::array<unsigned, static_cast<std::size_t>(Stage::kStopping) + 1> seen_{};
+};
+
+TEST(M2LifecycleTest, PublicM1AndExplicitPrivateAdoption) {
+  auto env = NewMemEnv();
+  std::unique_ptr<DB> public_db;
+  const auto options = Settings(*env);
+  ASSERT_TRUE(DB::Open(options, kDir, &public_db).ok());
+  EXPECT_EQ(Contents(*env), (std::map<std::string, std::string>{
+                                {"000001.log", ""}, {"LOCK", ""}}));
+  ASSERT_TRUE(public_db->Put({true}, Slice(kBinary), Slice("m1")).ok());
+  public_db.reset();
+  const auto original = Contents(*env);
+  ASSERT_TRUE(DB::Open(options, kDir, &public_db).ok());
+  EXPECT_EQ(Contents(*env), original);
+  ASSERT_TRUE(public_db->Put({}, Slice(""), Slice("")).ok());
+  public_db.reset();
+  const auto legacy = Contents(*env);
+  ASSERT_EQ(legacy.size(), 2U);
+
+  std::unique_ptr<RecoveredDB> live;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, live).ok());
+  EXPECT_EQ(live->committed(), 2U);
+  EXPECT_EQ(ReadFile(*env, "/db/000001.log"), legacy.at("000001.log"));
+  ExpectValue(*live, Slice(kBinary), 2, {{kBinary, "m1", false, 1}});
+  ASSERT_TRUE(live->Delete({true}, Slice(kBinary)).ok());
+  ASSERT_TRUE(live->Close().ok());
+  const auto adopted = Contents(*env);
+  EXPECT_TRUE(DB::Open(options, kDir, &public_db).IsNotSupported());
+  EXPECT_FALSE(public_db);
+  EXPECT_EQ(Contents(*env), adopted);
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, live).ok());
+  EXPECT_EQ(live->committed(), 3U);
+  ExpectValue(*live, Slice(kBinary), 3, {{kBinary, "", true, 3}});
+  ExpectValue(*live, Slice(""), 3, {{"", "", false, 2}});
+}
+
+TEST(M2LifecycleTest, ExactFenceAndBarrierOrder) {
+  auto mem = NewMemEnv();
+  RecoveryFaultEnv env(*mem);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(Settings(env), kDir, db).ok());
+  env.actions.clear();
+  WriteBatch empty;
+  ASSERT_TRUE(db->Write({true}, empty).ok());
+  EXPECT_TRUE(env.actions.empty());
+  // WAL header (7) + batch header (12) + type, key length and value length
+  // (5 combined) place the first batch exactly seven bytes before block end.
+  const std::string first(wal::kBlockSize - 7 - 24, 'a');
+  ASSERT_TRUE(db->Put({}, Slice(""), Slice(first)).ok());
+  ASSERT_EQ(ReadFile(*mem, "/db/000001.log").size(), wal::kBlockSize - 7);
+  EXPECT_EQ(db->authority().root.wal_end, 0U);
+  EXPECT_EQ(db->authority().root.durable, 0U);
+  EXPECT_EQ(env.actions, (std::vector<std::string>{"write /db/000001.log",
+                                                   "write /db/000001.log"}));
+  env.actions.clear();
+  const std::string second(2 * wal::kBlockSize, 'b');
+  ASSERT_TRUE(db->Put({true}, Slice("long"), Slice(second)).ok());
+  const auto actions = env.actions;
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_TRUE(mem->NewRandomAccessFile("/db/000001.log", file).ok());
+  wal::LogReader reader(*file);
+  wal::LogRecord rec;
+  ASSERT_TRUE(reader.Next(rec).ok());
+  ASSERT_TRUE(reader.Next(rec).ok());
+  EXPECT_EQ(rec.start_offset, wal::kBlockSize - 7);
+  EXPECT_EQ(db->authority().root.wal_end, rec.end_offset);
+  EXPECT_EQ(db->authority().root.durable, 2U);
+  EXPECT_EQ(db->committed(), 2U);
+  const std::vector<std::string> settlement{"sync /db/000001.log",
+                                            "open-write /db/CURRENT.tmp",
+                                            "write /db/CURRENT.tmp",
+                                            "sync /db/CURRENT.tmp",
+                                            "close /db/CURRENT.tmp",
+                                            "rename /db/CURRENT.tmp",
+                                            "syncdir /db",
+                                            "open-write /db/CURRENT.guard.tmp",
+                                            "write /db/CURRENT.guard.tmp",
+                                            "sync /db/CURRENT.guard.tmp",
+                                            "close /db/CURRENT.guard.tmp",
+                                            "rename /db/CURRENT.guard.tmp",
+                                            "syncdir /db"};
+  auto sync = std::find(actions.begin(), actions.end(), settlement.front());
+  ASSERT_NE(sync, actions.end());
+  EXPECT_EQ((std::vector<std::string>(sync, actions.end())), settlement);
+  EXPECT_EQ(std::count(actions.begin(), sync, "write /db/000001.log"), 7);
+  const auto authority = db->authority();
+  db.reset();
+  ASSERT_TRUE(RecoveredDB::OpenLive(Settings(env), kDir, db).ok());
+  EXPECT_EQ(db->authority().root.wal_end, authority.root.wal_end);
+  ExpectValue(*db, Slice("long"), 2, {{"long", second, false, 2}});
+}
+
+TEST(M2LifecycleTest, RepeatedFlushRetiresCoveredWalAndPreservesHistory) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 1;
+  options.block_size = 32;
+  options.block_restart_interval = 1;
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+  WriteBatch first;
+  first.Put(Slice(kBinary), Slice("old"));
+  first.Put(Slice(""), Slice(""));
+  first.Put(Slice(kBinary), Slice("new"));
+  ASSERT_TRUE(db->Write({}, first).ok());
+  ASSERT_TRUE(db->WaitForFlush(3).ok());
+  ASSERT_TRUE(db->Delete({true}, Slice(kBinary)).ok());
+  ASSERT_TRUE(db->WaitForFlush(4).ok());
+  const auto version = db->authority().version;
+  ASSERT_EQ(version->tables.size(), 2U);
+  EXPECT_EQ(version->flushed, 4U);
+  EXPECT_EQ(version->sealed, 0U);
+  EXPECT_FALSE(Exists(*env, "/db/000001.log"));
+  EXPECT_EQ(std::count_if(version->tables.begin(), version->tables.end(),
+                          [](const TableFile& f) { return f.entries == 3; }),
+            1);
+  for (const auto& descriptor : version->tables) {
+    std::shared_ptr<const table::Table> table;
+    ASSERT_TRUE(table::Table::Open(
+                    *env, Named(kDir, FileKind::kTable, descriptor.file), table)
+                    .ok());
+    table::TableProperties verified;
+    ASSERT_TRUE(table->Verify(verified).ok());
+    EXPECT_EQ(verified.entries, descriptor.entries);
+    EXPECT_EQ(verified.min_sequence, descriptor.min);
+    EXPECT_EQ(verified.max_sequence, descriptor.max);
+  }
+  const std::vector<Mutation> history{{kBinary, "old", false, 1},
+                                      {"", "", false, 2},
+                                      {kBinary, "new", false, 3},
+                                      {kBinary, "", true, 4}};
+  for (unsigned reopen = 0; reopen < 3; ++reopen) {
+    for (SequenceNumber seq = 0; seq <= 4; ++seq) {
+      ExpectValue(*db, Slice(kBinary), seq, history);
+      ExpectValue(*db, Slice(""), seq, history);
+    }
+    db.reset();
+    options.paranoid_checks = reopen % 2 == 0;
+    ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+  }
+  ASSERT_TRUE(db->Put({}, Slice("next"), Slice("5")).ok());
+  EXPECT_EQ(db->committed(), 5U);
+}
+
+TEST(M2LifecycleTest, BatchWatermarkHidesPartiallyLinkedNodes) {
+  auto env = NewMemEnv();
+  StageGate gate(Stage::kLinked, 1);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(
+      RecoveredDB::OpenLive(Settings(*env), kDir, db, gate.Hooks()).ok());
+  WriteBatch batch;
+  batch.Put(Slice("a"), Slice("first"));
+  batch.Put(Slice("b"), Slice("second"));
+  Status written;
+  std::thread writer([&] { written = db->Write({}, batch); });
+  EXPECT_TRUE(gate.Wait(Stage::kLinked));
+  EXPECT_EQ(db->committed(), 0U);
+  ExpectValue(*db, Slice("a"), 0, {});
+  ExpectValue(*db, Slice("b"), 0, {});
+  gate.Release();
+  writer.join();
+  EXPECT_TRUE(written.ok());
+  EXPECT_EQ(db->committed(), 2U);
+  ExpectValue(*db, Slice("a"), 2, {{"a", "first", false, 1}});
+  ExpectValue(*db, Slice("b"), 2, {{"b", "second", false, 2}});
+}
+
+TEST(M2LifecycleTest, CapturedViewSurvivesRotationAndInstallation) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 1;
+  StageGate gate(Stage::kReadCaptured);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, gate.Hooks()).ok());
+  std::string first = "preserved";
+  Status reading;
+  std::thread reader([&] { reading = db->Get({}, Slice("key"), first); });
+  EXPECT_TRUE(gate.Wait(Stage::kReadCaptured));
+  EXPECT_TRUE(db->Put({}, Slice("key"), Slice("disk")).ok());
+  EXPECT_TRUE(db->WaitForFlush(1).ok());
+  gate.Release();
+  reader.join();
+  EXPECT_TRUE(reading.IsNotFound());
+  EXPECT_EQ(first, "preserved");
+  ExpectValue(*db, Slice("key"), 1, {{"key", "disk", false, 1}});
+}
+
+TEST(M2LifecycleTest, BlockedWritersWakeOnUncertainWorkerFailure) {
+  auto mem = NewMemEnv();
+  RecoveryFaultEnv env(*mem);
+  auto options = Settings(env);
+  options.write_buffer_size = 1;
+  StageGate gate(Stage::kBeforeBuild);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, gate.Hooks()).ok());
+  env.fail_action = "sync /db/000004.sst.tmp";
+  env.after = true;
+  env.throw_on_failure = true;
+  EXPECT_TRUE(db->Put({}, Slice("sealed"), Slice("old")).ok());
+  EXPECT_TRUE(gate.Wait(Stage::kBeforeBuild));
+  EXPECT_TRUE(db->Put({}, Slice("active"), Slice("new")).ok());
+  EXPECT_EQ(db->authority().version->sealed, 1U);
+  std::array<Status, 3> results;
+  std::vector<std::thread> writers;
+  for (unsigned i = 0; i < results.size(); ++i)
+    writers.emplace_back(
+        [&, i] { results[i] = db->Put({}, Slice("no"), Slice("no")); });
+  EXPECT_TRUE(gate.Wait(Stage::kWaiting, 3));
+  gate.Release();
+  for (auto& writer : writers) writer.join();
+  for (const auto& status : results) EXPECT_TRUE(status.IsIOError());
+  EXPECT_TRUE(db->WaitForFlush(1).IsIOError());
+  EXPECT_EQ(db->committed(), 2U);
+  EXPECT_TRUE(Exists(*mem, "/db/000001.log"));
+  EXPECT_TRUE(Exists(*mem, "/db/000004.sst.tmp"));
+  ExpectValue(*db, Slice("sealed"), 2, {{"sealed", "old", false, 1}});
+  db.reset();
+  options.env = mem.get();
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+  EXPECT_TRUE(db->WaitForFlush(2).ok());
+  EXPECT_FALSE(Exists(*mem, "/db/000001.log"));
+  ExpectValue(*db, Slice("active"), 2, {{"active", "new", false, 2}});
+}
+
+TEST(M2LifecycleTest, CloseJoinsBeforeReleasingLockAndResumesSealedWal) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 1;
+  StageGate gate(Stage::kBeforeInstall);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, gate.Hooks()).ok());
+  EXPECT_TRUE(db->Put({true}, Slice("key"), Slice("value")).ok());
+  EXPECT_TRUE(gate.Wait(Stage::kBeforeInstall));
+  Status closed;
+  std::thread closer([&] { closed = db->Close(); });
+  EXPECT_TRUE(gate.Wait(Stage::kStopping));
+  std::unique_ptr<RecoveredDB> contender;
+  EXPECT_TRUE(RecoveredDB::OpenLive(options, kDir, contender).IsIOError());
+  EXPECT_TRUE(Exists(*env, "/db/000001.log"));
+  gate.Release();
+  closer.join();
+  EXPECT_TRUE(closed.ok());
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, contender).ok());
+  EXPECT_TRUE(contender->WaitForFlush(1).ok());
+  EXPECT_FALSE(Exists(*env, "/db/000001.log"));
+  ExpectValue(*contender, Slice("key"), 1, {{"key", "value", false, 1}});
+}
+
+TEST(M2LifecycleTest, NativeRelativePathAnchorsWorkerAndAllPublication) {
+  auto& env = *Env::Default();
+  test::TempDirectory left, right;
+  const auto cwd = std::filesystem::current_path();
+  struct RestoreCwd {
+    std::filesystem::path path;
+    ~RestoreCwd() {
+      std::error_code error;
+      std::filesystem::current_path(path, error);
+      EXPECT_FALSE(error);
+    }
+  } restore{cwd};
+  const auto wrong = right.path() + "/db";
+  std::unique_ptr<DB> legacy;
+  ASSERT_TRUE(DB::Open({}, wrong, &legacy).ok());
+  ASSERT_TRUE(legacy->Put({}, Slice("key"), Slice("untouched")).ok());
+  legacy.reset();
+  const auto before = Contents(env, wrong);
+  std::filesystem::current_path(left.path());
+  auto options = Settings(env);
+  options.write_buffer_size = 1;
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, "db/.", db).ok());
+  std::filesystem::current_path(right.path());
+  ASSERT_TRUE(db->Put({true}, Slice("key"), Slice("rightful")).ok());
+  ASSERT_TRUE(db->WaitForFlush(1).ok());
+  ExpectValue(*db, Slice("key"), 1, {{"key", "rightful", false, 1}});
+  EXPECT_EQ(Contents(env, wrong), before);
+  EXPECT_FALSE(Exists(env, left.path() + "/db/000001.log"));
+  db.reset();
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, left.path() + "/db", db).ok());
+  ExpectValue(*db, Slice("key"), 1, {{"key", "rightful", false, 1}});
+}
+
+TEST(M2LifecycleTest, PreparationExhaustionLeavesWalUntouchedAndWorkerUsable) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 1;
+  bool fail = true;
+  LifecycleHooks hooks;
+  hooks.context = &fail;
+  hooks.fail_preparation = [](void* context, MemTable::PrepareStage stage,
+                              std::size_t index) noexcept {
+    return *static_cast<bool*>(context) &&
+           stage == MemTable::PrepareStage::kNode && index == 1;
+  };
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, hooks).ok());
+  const auto initial = Contents(*env);
+  WriteBatch batch;
+  const std::string large(256U << 10, 'x');
+  batch.Put(Slice("large"), Slice(large));
+  batch.Delete(Slice("other"));
+  EXPECT_TRUE(db->Write({true}, batch).IsResourceExhausted());
+  EXPECT_EQ(db->committed(), 0U);
+  EXPECT_EQ(Contents(*env), initial);
+  fail = false;
+  ASSERT_TRUE(db->Write({}, batch).ok());
+  ASSERT_TRUE(db->WaitForFlush(2).ok());
+  EXPECT_EQ(db->authority().version->tables.front().entries, 2U);
+
+  // Retained arena bytes below threshold must also be discarded when the
+  // active table is empty. Keeping them would stall the following small write.
+  options.write_buffer_size = 16U << 10;
+  fail = true;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, "/retry", db, hooks).ok());
+  WriteBatch moderate;
+  const std::string medium(7U << 10, 'm');
+  moderate.Put(Slice("medium"), Slice(medium));
+  moderate.Delete(Slice("other"));
+  EXPECT_TRUE(db->Write({}, moderate).IsResourceExhausted());
+  fail = false;
+  ASSERT_TRUE(db->Write({}, moderate).ok());
+  ASSERT_TRUE(db->Put({}, Slice("next"), Slice("small")).ok());
+  EXPECT_EQ(db->authority().version->active, 1U);
+  EXPECT_EQ(db->authority().version->flushed, 0U);
+}
+
+TEST(M2LifecycleTest, ExhaustedPublicationIsRejectedBeforeWalAppend) {
+  auto mem = NewMemEnv();
+  std::unique_ptr<Publisher> initial;
+  Bootstrap(*mem, kDir, initial);
+  auto root = initial->authority().root;
+  root.publication = UINT64_MAX - 1;
+  RootFile(*mem, root);
+  RootFile(*mem, root, RootKind::kGuard);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(Settings(*mem), kDir, db).ok());
+  ASSERT_EQ(db->authority().root.publication, UINT64_MAX);
+  const auto before = Contents(*mem);
+  EXPECT_TRUE(
+      db->Put({true}, Slice("sync"), Slice("rejected")).IsResourceExhausted());
+  EXPECT_EQ(Contents(*mem), before);
+  EXPECT_EQ(db->committed(), 0U);
+  EXPECT_TRUE(db->Put({}, Slice("async"), Slice("accepted")).ok());
+  EXPECT_EQ(db->committed(), 1U);
+}
+
+struct LifecycleFault {
+  const char* action;
+  unsigned occurrence = 1;
+};
+
+TEST(M2LifecycleTest, SyncedWriteFailuresLatchAndPreserveAcknowledgedPrefix) {
+  const LifecycleFault steps[] = {
+      {"write /db/000001.log"},
+      {"write /db/000001.log", 2},
+      {"sync /db/000001.log"},
+      {"open-write /db/CURRENT.tmp"},
+      {"write /db/CURRENT.tmp"},
+      {"sync /db/CURRENT.tmp"},
+      {"close /db/CURRENT.tmp"},
+      {"rename /db/CURRENT.tmp"},
+      {"syncdir /db"},
+      {"open-write /db/CURRENT.guard.tmp"},
+      {"write /db/CURRENT.guard.tmp"},
+      {"sync /db/CURRENT.guard.tmp"},
+      {"close /db/CURRENT.guard.tmp"},
+      {"rename /db/CURRENT.guard.tmp"},
+      {"syncdir /db", 2},
+  };
+  for (const auto& step : steps) {
+    for (bool after : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << step.action << '/' << step.occurrence << '/' << after);
+      auto mem = NewMemEnv();
+      RecoveryFaultEnv env(*mem);
+      std::unique_ptr<RecoveredDB> db;
+      ASSERT_TRUE(RecoveredDB::OpenLive(Settings(env), kDir, db).ok());
+      ASSERT_TRUE(db->Put({true}, Slice("stable"), Slice("keep")).ok());
+      const auto prior = db->authority().root;
+      env.fail_action = step.action;
+      env.fail_on_match = step.occurrence;
+      env.after = after;
+      env.throw_on_failure = after;
+      WriteBatch batch;
+      batch.Delete(Slice("stable"));
+      batch.Put(Slice("other"), Slice("whole"));
+      EXPECT_TRUE(db->Write({true}, batch).IsIOError());
+      EXPECT_EQ(db->committed(), 1U);
+      EXPECT_TRUE(db->authority().root == prior);
+      ExpectValue(*db, Slice("stable"), 1, {{"stable", "keep", false, 1}});
+      const auto failed = Contents(*mem);
+      EXPECT_TRUE(db->Put({}, Slice("late"), Slice("blocked")).IsIOError());
+      EXPECT_EQ(Contents(*mem), failed);
+      db.reset();
+      ASSERT_TRUE(RecoveredDB::Open(Settings(*mem), kDir, db).ok());
+      const auto sequence = db->committed();
+      ASSERT_TRUE(sequence == 1 || sequence == 3);
+      EXPECT_GE(db->authority().root.wal_end, prior.wal_end);
+      ExpectValue(*db, Slice("stable"), sequence,
+                  {{"stable", "keep", false, 1}, {"stable", "", true, 2}});
+      ExpectValue(*db, Slice("other"), sequence,
+                  {{"other", "whole", false, 3}});
+      ExpectValue(*db, Slice("late"), sequence, {});
+    }
+  }
+}
+
+TEST(M2LifecycleTest, RotationAndFlushFaultsPreserveReplayUntilGuardSettles) {
+  const LifecycleFault steps[] = {
+      {"sync /db/000001.log"},
+      {"close /db/000001.log"},
+      {"open-write /db/000003.log"},
+      {"sync /db/000003.log"},
+      {"syncdir /db"},
+      {"open-write /db/MANIFEST-000002"},
+      {"write /db/MANIFEST-000002"},
+      {"sync /db/MANIFEST-000002"},
+      {"close /db/MANIFEST-000002"},
+      {"open-write /db/CURRENT.tmp"},
+      {"write /db/CURRENT.tmp"},
+      {"sync /db/CURRENT.tmp"},
+      {"close /db/CURRENT.tmp"},
+      {"rename /db/CURRENT.tmp"},
+      {"syncdir /db", 2},
+      {"open-write /db/CURRENT.guard.tmp"},
+      {"write /db/CURRENT.guard.tmp"},
+      {"sync /db/CURRENT.guard.tmp"},
+      {"close /db/CURRENT.guard.tmp"},
+      {"rename /db/CURRENT.guard.tmp"},
+      {"syncdir /db", 3},
+      {"open-write /db/000004.sst.tmp"},
+      {"write /db/000004.sst.tmp"},
+      {"sync /db/000004.sst.tmp"},
+      {"close /db/000004.sst.tmp"},
+      {"rename /db/000004.sst.tmp"},
+      {"syncdir /db", 4},
+      {"open-write /db/MANIFEST-000002", 2},
+      {"write /db/MANIFEST-000002", 2 + 1},
+      {"write /db/MANIFEST-000002", 2 + 3},
+      {"write /db/MANIFEST-000002", 2 + 5},
+      {"sync /db/MANIFEST-000002", 2},
+      {"close /db/MANIFEST-000002", 2},
+      {"open-write /db/CURRENT.tmp", 2},
+      {"write /db/CURRENT.tmp", 2},
+      {"sync /db/CURRENT.tmp", 2},
+      {"close /db/CURRENT.tmp", 2},
+      {"rename /db/CURRENT.tmp", 2},
+      {"syncdir /db", 5},
+      {"open-write /db/CURRENT.guard.tmp", 2},
+      {"write /db/CURRENT.guard.tmp", 2},
+      {"sync /db/CURRENT.guard.tmp", 2},
+      {"close /db/CURRENT.guard.tmp", 2},
+      {"rename /db/CURRENT.guard.tmp", 2},
+      {"syncdir /db", 6},
+  };
+  for (const auto& step : steps) {
+    for (bool after : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << step.action << '/' << step.occurrence << '/' << after);
+      auto mem = NewMemEnv();
+      RecoveryFaultEnv env(*mem);
+      auto options = Settings(env);
+      options.write_buffer_size = 1;
+      std::unique_ptr<RecoveredDB> db;
+      ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+      env.actions.clear();
+      env.fail_action = step.action;
+      env.fail_on_match = step.occurrence;
+      env.after = after;
+      ASSERT_TRUE(db->Put({}, Slice("key"), Slice("survives")).ok());
+      EXPECT_TRUE(db->WaitForFlush(1).IsIOError());
+      EXPECT_EQ(db->authority().version->flushed, 0U);
+      EXPECT_EQ(env.matches, step.occurrence);
+      EXPECT_TRUE(Exists(*mem, "/db/000001.log"));
+      EXPECT_TRUE(db->Delete({}, Slice("key")).IsIOError());
+      ExpectValue(*db, Slice("key"), 1, {{"key", "survives", false, 1}});
+      db.reset();
+      options.env = mem.get();
+      ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+      ASSERT_TRUE(db->WaitForFlush(1).ok());
+      EXPECT_FALSE(Exists(*mem, "/db/000001.log"));
+      ExpectValue(*db, Slice("key"), 1, {{"key", "survives", false, 1}});
+    }
+  }
+}
+
+TEST(M2LifecycleTest, RetirementFailuresKeepSettledGenerationWritable) {
+  for (const auto& step : {LifecycleFault{"delete /db/000001.log"},
+                           LifecycleFault{"syncdir /db", 7}}) {
+    for (bool after : {false, true}) {
+      auto mem = NewMemEnv();
+      RecoveryFaultEnv env(*mem);
+      auto options = Settings(env);
+      options.write_buffer_size = 1;
+      std::unique_ptr<RecoveredDB> db;
+      ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+      env.fail_action = step.action;
+      env.fail_on_match = step.occurrence;
+      env.after = after;
+      ASSERT_TRUE(db->Put({}, Slice("disk"), Slice("kept")).ok());
+      ASSERT_TRUE(db->WaitForFlush(1).ok());
+      EXPECT_TRUE(db->cleanup_status().IsIOError());
+      EXPECT_EQ(db->authority().version->flushed, 1U);
+      EXPECT_EQ(Exists(*mem, "/db/000001.log"), step.occurrence == 1 && !after);
+      ASSERT_TRUE(db->Put({true}, Slice("later"), Slice("ok")).ok());
+      db.reset();
+      options.env = mem.get();
+      ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+      EXPECT_FALSE(Exists(*mem, "/db/000001.log"));
+      ExpectValue(*db, Slice("disk"), 2, {{"disk", "kept", false, 1}});
+      ExpectValue(*db, Slice("later"), 2, {{"later", "ok", false, 2}});
+    }
+  }
+}
+
+TEST(M2LifecycleTest, ShortAndZeroSuccessWalAppendsLatchBeforeVisibility) {
+  for (const auto mode : {RecoveryFaultEnv::ShortWrite::kZero,
+                          RecoveryFaultEnv::ShortWrite::kPrefix}) {
+    auto mem = NewMemEnv();
+    RecoveryFaultEnv env(*mem);
+    std::unique_ptr<RecoveredDB> db;
+    ASSERT_TRUE(RecoveredDB::OpenLive(Settings(env), kDir, db).ok());
+    ASSERT_TRUE(db->Put({true}, Slice("key"), Slice("stable")).ok());
+    const auto prior = db->authority().root;
+    env.short_write = mode;
+    EXPECT_TRUE(db->Delete({}, Slice("key")).IsIOError());
+    EXPECT_EQ(db->committed(), 1U);
+    EXPECT_TRUE(db->authority().root == prior);
+    EXPECT_TRUE(db->Delete({true}, Slice("key")).IsIOError());
+    db.reset();
+    ASSERT_TRUE(RecoveredDB::OpenLive(Settings(*mem), kDir, db).ok());
+    EXPECT_EQ(db->committed(), 1U);
+    ExpectValue(*db, Slice("key"), 1, {{"key", "stable", false, 1}});
+  }
+}
+
+TEST(M2LifecycleTest, ReadersPinOlderDiskVersionAcrossInstallation) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 1;
+  StageGate gate(Stage::kReadCaptured);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, gate.Hooks()).ok());
+  ASSERT_TRUE(db->Put({}, Slice("versioned"), Slice("older")).ok());
+  ASSERT_TRUE(db->WaitForFlush(1).ok());
+  std::string value;
+  Status read;
+  std::thread reader([&] { read = db->Get({}, Slice("versioned"), value); });
+  EXPECT_TRUE(gate.Wait(Stage::kReadCaptured));
+  EXPECT_TRUE(db->Delete({}, Slice("versioned")).ok());
+  EXPECT_TRUE(db->WaitForFlush(2).ok());
+  gate.Release();
+  reader.join();
+  EXPECT_TRUE(read.ok());
+  EXPECT_EQ(value, "older");
+  ExpectValue(*db, Slice("versioned"), 2, {{"versioned", "", true, 2}});
+  EXPECT_TRUE(gate.Wait(Stage::kReadTable));
+}
+
+TEST(M2LifecycleTest,
+     ConcurrentReadersCheckHistoricalSequencesAcrossRotations) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 8192;
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+  std::atomic<bool> stop{false};
+  std::atomic<bool> mismatch{false};
+  std::atomic<unsigned> checked{0};
+  const auto value_for = [](SequenceNumber x) {
+    return std::to_string(x) + std::string(384, 'x');
+  };
+  std::array<std::thread, 3> readers;
+  for (auto& reader : readers) {
+    reader = std::thread([&] {
+      while (!stop.load()) {
+        const auto capture = db->committed();
+        if (capture == 0) {
+          std::this_thread::yield();
+          continue;
+        }
+        const auto check = (capture + 1) / 2;
+        std::string output;
+        const auto status = db->GetAt(Slice("history"), check, output);
+        if (!status.ok() || output != value_for(check)) mismatch = true;
+        ++checked;
+      }
+    });
+  }
+  for (SequenceNumber number = 1; number <= 220; ++number) {
+    const auto value = value_for(number);
+    const auto status =
+        db->Put({number % 7 == 0}, Slice("history"), Slice(value));
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    if (number == 1) {
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (checked == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    }
+    if (!status.ok()) break;
+  }
+  stop = true;
+  for (auto& reader : readers) reader.join();
+  EXPECT_FALSE(mismatch);
+  EXPECT_GT(checked, 0U);
+  EXPECT_GT(db->authority().version->tables.size(), 2U);
+}
+
+TEST(M2LifecycleTest, WorkerDoesNotPublishAfterALatchedWriteFailure) {
+  auto mem = NewMemEnv();
+  RecoveryFaultEnv env(*mem);
+  auto options = Settings(env);
+  options.write_buffer_size = 1;
+  StageGate gate(Stage::kBeforeBuild);
+  std::unique_ptr<RecoveredDB> db;
+  ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db, gate.Hooks()).ok());
+  EXPECT_TRUE(db->Put({}, Slice("sealed"), Slice("safe")).ok());
+  EXPECT_TRUE(gate.Wait(Stage::kBeforeBuild));
+  env.fail_action = "write /db/000003.log";
+  env.after = true;
+  EXPECT_TRUE(db->Delete({true}, Slice("sealed")).IsIOError());
+  EXPECT_EQ(db->committed(), 1U);
+  const auto before = Contents(*mem);
+  gate.Release();
+  EXPECT_TRUE(db->Close().ok());
+  EXPECT_EQ(Contents(*mem), before);
+  EXPECT_TRUE(Exists(*mem, "/db/000001.log"));
+}
+
+TEST(M2LifecycleTest, LaterRolloverOutputCannotAuthorizeAPartialFlush) {
+  // A long identical user key and restart interval 1 fill the 16 MiB index
+  // before the 256 MiB file limit. This exercises real rollover cheaply.
+  const std::string key(60U << 10, '\x81');
+  constexpr SequenceNumber count = 280;
+  WriteBatch batch;
+  for (SequenceNumber i = 1; i <= count; ++i) {
+    if (i == count - 1) {
+      batch.Delete(Slice(key));
+    } else {
+      const auto value = std::to_string(i);
+      batch.Put(Slice(key), Slice(value));
+    }
+  }
+
+  for (const auto* fault :
+       {"", "sync /db/000005.sst.tmp", "rename /db/000005.sst.tmp"}) {
+    SCOPED_TRACE(fault);
+    auto mem = NewMemEnv();
+    RecoveryFaultEnv env(*mem);
+    auto options = Settings(env);
+    options.write_buffer_size = 1;
+    options.block_size = 1;
+    options.block_restart_interval = 1;
+    std::unique_ptr<RecoveredDB> db;
+    ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, db).ok());
+    env.fail_action = fault;
+    env.after = env.fail_action.find("rename") == 0;
+    ASSERT_TRUE(db->Write({}, batch).ok());
+    const auto flush = db->WaitForFlush(count);
+    EXPECT_EQ(db->committed(), count);
+    const auto installed = db->authority();
+    metadata::Authority disk;
+    ASSERT_TRUE(metadata::ReadAuthority(*mem, kDir, disk).ok());
+    EXPECT_EQ(disk.root, installed.root);
+    EXPECT_TRUE(Exists(*mem, "/db/000004.sst"));
+    if (env.fail_action.empty()) {
+      ASSERT_TRUE(flush.ok()) << flush.ToString();
+      EXPECT_EQ(installed.version->flushed, count);
+      ASSERT_EQ(installed.version->tables.size(), 2U);
+      EXPECT_EQ(installed.version->tables[0].entries +
+                    installed.version->tables[1].entries,
+                count);
+      EXPECT_EQ(disk.version->tables, installed.version->tables);
+      EXPECT_FALSE(Exists(*mem, "/db/000001.log"));
+    } else {
+      ASSERT_TRUE(flush.IsIOError()) << flush.ToString();
+      EXPECT_EQ(env.matches, 1U);
+      EXPECT_EQ(installed.version->sealed, 1U);
+      EXPECT_EQ(installed.version->flushed, 0U);
+      EXPECT_TRUE(disk.version->tables.empty());
+      EXPECT_TRUE(Exists(*mem, "/db/000001.log"));
+      EXPECT_TRUE(db->Delete({true}, Slice(key)).IsIOError());
+    }
+    db.reset();
+    EXPECT_EQ(env.live_handles, 0);
+    ASSERT_TRUE(RecoveredDB::Open(Settings(*mem, true), kDir, db).ok());
+    EXPECT_EQ(db->committed(), count);
+    if (flush.IsIOError()) {
+      EXPECT_FALSE(Exists(*mem, "/db/000004.sst"));
+      EXPECT_FALSE(Exists(*mem, "/db/000005.sst"));
+      EXPECT_FALSE(Exists(*mem, "/db/000005.sst.tmp"));
+      EXPECT_TRUE(Exists(*mem, "/db/000001.log"));
+    }
+    for (const auto captured :
+         {SequenceNumber{1}, count / 2, count - 1, count}) {
+      std::string value = "unchanged";
+      const auto read = db->GetAt(Slice(key), captured, value);
+      if (captured == count - 1) {
+        EXPECT_TRUE(read.IsNotFound());
+        EXPECT_EQ(value, "unchanged");
+      } else {
+        EXPECT_TRUE(read.ok()) << read.ToString();
+        EXPECT_EQ(value, std::to_string(captured));
+      }
     }
   }
 }

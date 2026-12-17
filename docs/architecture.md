@@ -108,3 +108,9 @@ Open synchronizes the WAL and namespace on initialization. On existing databases
 `sync=true` requires successful WAL sync before a write returns OK. An append or required-sync error leaves the committed watermark unchanged and disables subsequent writes on that handle. Reads can continue at the last committed sequence. A complete record from a failed call may replay after reopen. A healthy empty batch consumes no sequence and performs no I/O.
 
 Repair is limited to a structurally incomplete EOF suffix and uses the end of the last fully validated logical batch. Paranoid mode rejects incomplete tails. Both modes reject complete corruption and ambiguous framing. A read-only rejection preserves WAL bytes. Failures after successful truncation can leave the repaired length in place while withholding the DB handle. [File formats](file_formats.md#m1-physical-wal)
+
+## M2.6 private write and flush lifecycle
+
+The private live entry point hands the recovered WAL append handle and guarded metadata publisher to a single-writer coordinator. A write reserves an exact sequence range and prepares the MemTable nodes, verifies the append boundary, and settles both root records when sync is requested. A reader captures the visible sequence and its source pins together. The worker rotates a full active table, builds SSTables from one frozen generation and publishes the new Version before retiring the covered WAL.
+
+Public `DB::Open` retains the M1 path. M2.7 qualifies the private lifecycle with integrated crash testing. Public activation requires M2.8 acceptance and separate authorization. [M2.6 implementation](m2-6-implementation.md)

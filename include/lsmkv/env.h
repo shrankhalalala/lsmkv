@@ -48,7 +48,10 @@ class FileLock {
 enum class WriteMode { kCreateExclusive, kCreateOrTruncate, kAppendExisting };
 
 // Keep handles live through all operations. Serialize mutation and close on
-// each handle; positioned reads do not alter a file cursor.
+// each handle; positioned reads do not alter a file cursor. Environments
+// used by the M2 lifecycle support concurrent operations on different
+// handles and on the database namespace. Their path semantics must keep
+// database names anchored throughout the lifetime of the lock.
 class Env {
  public:
   virtual ~Env() = default;

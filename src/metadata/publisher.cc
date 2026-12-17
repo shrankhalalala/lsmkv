@@ -159,34 +159,12 @@ Status RemoveStage(Env& env, const std::vector<std::string>& names,
   return env.DeleteFile(path);
 }
 
-// Calculate the physical end before an append starts. The existing WAL
-// writer performs the framing, including an empty FIRST at a seven-byte end.
-Status Extend(std::uint64_t& end, std::size_t bytes) {
-  constexpr auto limit = std::min(kMaxOffset, posix::kMaxOffset);
-  do {
-    const auto room =
-        wal::kBlockSize - static_cast<std::size_t>(end % wal::kBlockSize);
-    const auto fragment =
-        room < wal::kHeaderSize ? 0 : std::min(bytes, room - wal::kHeaderSize);
-    const auto size =
-        room < wal::kHeaderSize ? room : wal::kHeaderSize + fragment;
-    if (end > limit || size > limit - end)
-      return Status::ResourceExhausted(
-          "manifest extent exhausted; reopen to refresh");
-    end += size;
-    bytes -= fragment;
-  } while (bytes != 0);
-  return Status::OK();
-}
-
 class ManifestRecords {
  public:
-  ManifestRecords(const Version& version, const Rotate* rotate,
-                  const Flush* flush)
-      : version_(version), rotate_(rotate), flush_(flush) {}
+  ManifestRecords(const Version& version, const Flush* flush)
+      : version_(version), flush_(flush) {}
 
   Status Walk(std::uint64_t& end, wal::LogWriter* writer) {
-    if (rotate_) return Emit(*rotate_, end, writer);
     const auto& tables = flush_ ? flush_->tables : version_.tables;
     const auto count = static_cast<std::uint64_t>(tables.size());
     auto status = flush_
@@ -215,13 +193,12 @@ class ManifestRecords {
     return status.ok() ? Write(end, writer) : status;
   }
   Status Write(std::uint64_t& end, wal::LogWriter* writer) {
-    auto status = Extend(end, scratch_.size());
+    auto status = wal::RecordEnd(end, scratch_.size(), end);
     if (status.ok() && writer) status = writer->Append(Slice(scratch_));
     return status;
   }
 
   const Version& version_;
-  const Rotate* rotate_;
   const Flush* flush_;
   std::string scratch_;
 };
@@ -534,7 +511,7 @@ Status Publisher::PublishSnapshot(FileId manifest, const Version& version,
     if (!ValidFence(next, *candidate))
       return Status::InvalidArgument("invalid WAL fence");
 
-    ManifestRecords records(*candidate, nullptr, nullptr);
+    ManifestRecords records(*candidate, nullptr);
     status = records.Walk(next.extent, nullptr);
     if (!status.ok()) return status;
     std::string current, guard, basename, stage_name;
@@ -582,25 +559,98 @@ Status Publisher::PublishSnapshot(FileId manifest, const Version& version,
   }
 }
 
-Status Publisher::PublishFence(SequenceNumber durable, std::uint64_t wal_end) {
+Status Publisher::PrepareRoot(Root next, VersionPin version,
+                              Prepared& output) const {
+  auto status = EncodeRoot(RootKind::kCurrent, next, output.current_);
+  if (status.ok()) status = EncodeRoot(RootKind::kGuard, next, output.guard_);
+  if (!status.ok()) return status;
+  output.prior_ = authority_.root;
+  output.next_ = next;
+  output.version_ = std::move(version);
+  output.owner_ = this;
+  return Status::OK();
+}
+
+Status Publisher::PrepareFence(SequenceNumber durable, std::uint64_t wal_end,
+                               Prepared& output) const try {
+  output.owner_ = nullptr;
+  auto status = HealthySettled();
+  if (!status.ok()) return status;
+  auto next = authority_.root;
+  status = NextPublication(next.publication, next.publication);
+  if (!status.ok()) return status;
+  next.durable = durable;
+  next.wal_end = wal_end;
+  if (!Advanced(authority_.root, next) ||
+      !ValidFence(next, *authority_.version))
+    return Status::InvalidArgument("invalid WAL fence progression");
+  output.manifest_.clear();
+  output.record_.clear();
+  return PrepareRoot(next, authority_.version, output);
+} catch (const std::bad_alloc&) {
+  return Status::ResourceExhausted();
+} catch (const std::length_error&) {
+  return Status::ResourceExhausted();
+}
+
+Status Publisher::PrepareRotate(const Rotate& rotate, Prepared& output) const
+    try {
+  output.owner_ = nullptr;
+  auto status = HealthySettled();
+  if (!status.ok()) return status;
+  auto next = authority_.root;
+  status = NextPublication(next.publication, next.publication);
+  if (!status.ok()) return status;
+  VersionPin version;
+  status = PrepareEdit(*authority_.version, rotate, version);
+  if (!status.ok()) return status;
+  if (rotate.through < next.durable)
+    return Status::InvalidArgument("sealed WAL fence regressed");
+  next.active = version->active;
+  next.durable = rotate.through;
+  next.wal_end = 0;
+  if (!ValidFence(next, *version))
+    return Status::InvalidArgument("invalid edit fence");
+  std::string name;
+  status = FileName(FileKind::kManifest, next.manifest, name);
+  if (!status.ok()) return status;
+  output.manifest_ = Path(directory_, name);
+  status = EncodeRecordInto(rotate, output.record_);
+  if (status.ok())
+    status = wal::RecordEnd(next.extent, output.record_.size(), next.extent);
+  return status.ok() ? PrepareRoot(next, std::move(version), output) : status;
+} catch (const std::bad_alloc&) {
+  return Status::ResourceExhausted();
+} catch (const std::length_error&) {
+  return Status::ResourceExhausted();
+}
+
+Status Publisher::PublishPrepared(Prepared& prepared) {
   bool writing = false;
   try {
     auto status = HealthySettled();
     if (!status.ok()) return status;
-    auto next = authority_.root;
-    status = NextPublication(next.publication, next.publication);
-    if (!status.ok()) return status;
-    next.durable = durable;
-    next.wal_end = wal_end;
-    if (!Advanced(authority_.root, next) ||
-        !ValidFence(next, *authority_.version))
-      return Status::InvalidArgument("invalid WAL fence progression");
-    std::string current, guard;
-    status = EncodeRoot(RootKind::kCurrent, next, current);
-    if (status.ok()) status = EncodeRoot(RootKind::kGuard, next, guard);
-    if (!status.ok()) return status;
+    if (prepared.owner_ != this || !(authority_.root == prepared.prior_))
+      return Status::InvalidArgument("stale prepared publication");
+    prepared.owner_ = nullptr;
     writing = true;
-    return Finish(next, authority_.version, Slice(current), Slice(guard));
+    if (!prepared.record_.empty()) {
+      std::unique_ptr<WritableFile> file;
+      status = env_.NewWritableFile(prepared.manifest_,
+                                    WriteMode::kAppendExisting, file);
+      std::unique_ptr<wal::LogWriter> writer;
+      if (status.ok())
+        status = wal::LogWriter::AtValidatedOffset(
+            std::move(file), prepared.prior_.extent, writer);
+      if (status.ok())
+        status = writer->AppendChecked(Slice(prepared.record_),
+                                       prepared.next_.extent);
+      if (status.ok()) status = writer->Sync();
+      if (status.ok()) status = writer->Close();
+      if (!status.ok()) return Latch(Required(std::move(status)));
+    }
+    return Finish(prepared.next_, std::move(prepared.version_),
+                  Slice(prepared.current_), Slice(prepared.guard_));
   } catch (const std::bad_alloc&) {
     return writing ? Latch(Status::ResourceExhausted())
                    : Status::ResourceExhausted();
@@ -613,24 +663,28 @@ Status Publisher::PublishFence(SequenceNumber durable, std::uint64_t wal_end) {
   }
 }
 
-Status Publisher::PublishEdit(VersionPin version, const Rotate* rotate,
-                              const Flush* flush) {
+Status Publisher::PublishFence(SequenceNumber durable, std::uint64_t wal_end) {
+  Prepared prepared;
+  auto status = PrepareFence(durable, wal_end, prepared);
+  return status.ok() ? PublishPrepared(prepared) : status;
+}
+
+Status Publisher::PublishRotate(const Rotate& rotate) {
+  Prepared prepared;
+  auto status = PrepareRotate(rotate, prepared);
+  return status.ok() ? PublishPrepared(prepared) : status;
+}
+
+Status Publisher::PublishEdit(VersionPin version, const Flush& flush) {
   bool writing = false;
   try {
     auto next = authority_.root;
     auto status = NextPublication(next.publication, next.publication);
     if (!status.ok()) return status;
-    if (rotate) {
-      if (rotate->through < next.durable)
-        return Status::InvalidArgument("sealed WAL fence regressed");
-      next.active = version->active;
-      next.durable = rotate->through;
-      next.wal_end = 0;
-    }
     if (!ValidFence(next, *version))
       return Status::InvalidArgument("invalid edit fence");
     const auto start = next.extent;
-    ManifestRecords records(*version, rotate, flush);
+    ManifestRecords records(*version, &flush);
     status = records.Walk(next.extent, nullptr);
     if (!status.ok()) return status;
     std::string current, guard, name;
@@ -657,26 +711,12 @@ Status Publisher::PublishEdit(VersionPin version, const Rotate* rotate,
   }
 }
 
-Status Publisher::PublishRotate(const Rotate& rotate) try {
-  auto status = HealthySettled();
-  if (!status.ok()) return status;
-  VersionPin candidate;
-  status = PrepareEdit(*authority_.version, rotate, candidate);
-  return status.ok() ? PublishEdit(std::move(candidate), &rotate, nullptr)
-                     : status;
-} catch (const std::bad_alloc&) {
-  return Status::ResourceExhausted();
-} catch (const std::length_error&) {
-  return Status::ResourceExhausted();
-}
-
 Status Publisher::PublishFlush(const Flush& flush) try {
   auto status = HealthySettled();
   if (!status.ok()) return status;
   VersionPin candidate;
   status = PrepareEdit(*authority_.version, flush, candidate);
-  return status.ok() ? PublishEdit(std::move(candidate), nullptr, &flush)
-                     : status;
+  return status.ok() ? PublishEdit(std::move(candidate), flush) : status;
 } catch (const std::bad_alloc&) {
   return Status::ResourceExhausted();
 } catch (const std::length_error&) {

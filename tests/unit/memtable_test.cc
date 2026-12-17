@@ -358,5 +358,45 @@ TEST(MemTableTest, ConcurrentWatermarkAndHistoricalReads) {
   }
 }
 
+TEST(MemTableTest, FrozenTraversalRejectsOutstandingPreparationAndMutation) {
+  MemTable table;
+  MemTable::FrozenCursor cursor;
+  EXPECT_TRUE(table.Traverse(cursor).IsInvalidArgument());
+  WriteBatch batch;
+  batch.Put(Slice("z"), Slice("first"));
+  batch.Put(Slice("a"), Slice("second"));
+  batch.Delete(Slice("z"));
+  std::string encoded;
+  ASSERT_TRUE(WriteBatchAccess::Encode(batch, 1, encoded).ok());
+  DecodedBatch decoded;
+  ASSERT_TRUE(DecodeWriteBatch(Slice(encoded), decoded).ok());
+  {
+    MemTable::PreparedBatch discarded;
+    ASSERT_TRUE(table.PrepareBatch(decoded, discarded).ok());
+    EXPECT_TRUE(table.Freeze().IsInvalidArgument());
+  }
+  MemTable::PreparedBatch prepared;
+  ASSERT_TRUE(table.PrepareBatch(decoded, prepared).ok());
+  MemTable::PreparedBatch moved(std::move(prepared));
+  EXPECT_TRUE(table.Freeze().IsInvalidArgument());
+  table.PublishPreparedBatch(moved);
+  ASSERT_TRUE(table.Freeze().ok());
+  EXPECT_TRUE(table.Freeze().IsInvalidArgument());
+  EXPECT_TRUE(table.PrepareBatch(decoded, moved).IsInvalidArgument());
+  EXPECT_TRUE(table.Add(4, ValueType::kTypeValue, Slice(""), Slice(""))
+                  .IsInvalidArgument());
+  ASSERT_TRUE(table.Traverse(cursor).ok());
+  for (const auto expected : std::array<SequenceNumber, 3>{2, 3, 1}) {
+    ASSERT_TRUE(cursor.Valid());
+    MemTableRecord record;
+    ASSERT_TRUE(cursor.Next(record).ok());
+    EXPECT_EQ(record.key.sequence, expected);
+    if (expected == 3) {
+      EXPECT_EQ(record.key.type, ValueType::kTypeDeletion);
+    }
+  }
+  EXPECT_FALSE(cursor.Valid());
+}
+
 }  // namespace
 }  // namespace lsmkv
