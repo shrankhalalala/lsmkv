@@ -109,8 +109,48 @@ Status MemTable::PrepareNode(SequenceNumber sequence, ValueType type,
   return Status::OK();
 }
 
+MemTable::PreparedBatch::~PreparedBatch() { Release(); }
+
+MemTable::PreparedBatch::PreparedBatch(PreparedBatch&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)),
+      nodes_(std::move(other.nodes_)) {}
+
+MemTable::PreparedBatch& MemTable::PreparedBatch::operator=(
+    PreparedBatch&& other) noexcept {
+  if (this != &other) {
+    Release();
+    nodes_ = std::move(other.nodes_);
+    owner_ = std::exchange(other.owner_, nullptr);
+  }
+  return *this;
+}
+
+void MemTable::PreparedBatch::Release() noexcept {
+  if (owner_) --std::exchange(owner_, nullptr)->prepared_;
+}
+
+Status MemTable::Freeze() noexcept {
+  if (frozen_ || prepared_ != 0) return Status::InvalidArgument();
+  frozen_ = true;
+  return Status::OK();
+}
+
+Status MemTable::Traverse(FrozenCursor& cursor) const& noexcept {
+  if (!frozen_) return Status::InvalidArgument();
+  cursor.node_ = entries_.First();
+  return Status::OK();
+}
+
+Status MemTable::FrozenCursor::Next(MemTableRecord& record) {
+  if (!node_) return Status::NotFound();
+  const auto status = DecodeMemTableRecord(node_->record(), record);
+  if (status.ok()) node_ = node_->Next();
+  return status;
+}
+
 Status MemTable::Add(SequenceNumber sequence, ValueType type, Slice user_key,
                      Slice value) {
+  if (frozen_) return Status::InvalidArgument();
   Node* node = nullptr;
   auto status =
       PrepareNode(sequence, type, user_key, value, node, nullptr, nullptr, 0);
@@ -120,9 +160,10 @@ Status MemTable::Add(SequenceNumber sequence, ValueType type, Slice user_key,
 
 Status MemTable::PrepareBatch(const DecodedBatch& batch, PreparedBatch& output,
                               FailPreparation fail, void* context) {
-  if (batch.count() == 0) return Status::InvalidArgument();
+  if (frozen_ || batch.count() == 0) return Status::InvalidArgument();
   PreparedBatch staged;
   staged.owner_ = this;
+  ++prepared_;
   if (fail && fail(context, PrepareStage::kBookkeeping, 0)) {
     return Status::ResourceExhausted();
   }
@@ -151,14 +192,14 @@ Status MemTable::PrepareBatch(const DecodedBatch& batch, PreparedBatch& output,
 void MemTable::PublishPreparedBatch(PreparedBatch& batch,
                                     LinkedObserver observe,
                                     void* context) noexcept {
-  assert(batch.owner_ == this);
+  assert(batch.owner_ == this && !frozen_);
   std::size_t linked = 0;
   for (auto* node : batch.nodes_) {
     entries_.LinkPrepared(node);
     if (observe) observe(context, ++linked);
   }
   batch.nodes_.clear();
-  batch.owner_ = nullptr;
+  batch.Release();
 }
 
 Status MemTable::Get(Slice user_key, SequenceNumber read_sequence,

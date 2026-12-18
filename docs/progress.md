@@ -692,6 +692,8 @@ The §10 M1 gates have evidence. Recommend repository-owner approval and publica
 
 ### Proposed M2 implementation order
 
+This M1 handoff records the initial plan. The [accepted M2.0 phase gates](m2-storage-spec.md#implementation-dependency-graph-and-acceptance) govern implementation.
+
 The M2 acceptance gates are reopen persistence after flush, successful verification by `sst_dump`, and differential testing with Reopen. The following order follows §§4.5, 4.6, 4.7, 4.9, and 10. [M2 specification](../PROJECT_A_LSM_KV_SPEC.md#10-milestones-acceptance-criteria-per-milestone)
 
 1. **Set the byte-format contracts and build the block layer.** Pin the restart-entry, restart-array, trailer checksum, compression type, separator, and BlockHandle encodings. Pin the 48-byte footer, magic, padding and absent-filter representation before writing files. M2 needs the table format and a filter-slot decision. Bloom work is scheduled for M3. Implement `BlockBuilder` and `Block` with bounded canonical decoding and seek support. Test exact bytes, round trips, restart seeks, malformed offsets, checksum failures, and truncated trailers.
@@ -702,3 +704,442 @@ The M2 acceptance gates are reopen persistence after flush, successful verificat
 6. **Run M2 acceptance.** Verify database state after flush and reopen, use `sst_dump` to verify the persisted SSTables, and extend the independent differential stream to exercise flush and Reopen with data split across live and persisted sources. Include corruption, regression, sanitizer, and memory-budget evidence. Compaction and public snapshots remain later milestones.
 
 M2 must evolve the M1 single-file namespace check, mandatory replay from sequence one, one-table lifetime, and never-retire-WAL assumptions. It should retain prepared non-failing publication, one captured read watermark, conservative corruption treatment, exclusive ownership, and the existing sync policy. The precise multi-WAL replay and CURRENT installation rules need design review before implementation.
+
+## M2.0 · Architecture and specification
+
+### Baseline verification
+
+The clean local `main`, tracked `origin/main`, published `refs/heads/main`, and peeled `m1` all resolved to `526b2a37e760e01f078e0d271ef21a4fdc0d0b0d`. The annotated `m1` tag object was `19437f9daddca420229d8472183b68be0f25391b` locally and on origin. Neither the local nor published refs had a `milestone/m2` branch before this work. Created local `milestone/m2` at verified `main`. The repository-local author is Shrankhala Singh <167643210+shrankhalalala@users.noreply.github.com>. The `m0` and `m1` refs and the backup stash at `4e64da91b3105b0c1251c5de15639286061d4a80` retain their starting IDs. All eight jobs for the published merge completed successfully on the macOS and Ubuntu workflow matrix. [Published M1 CI run](https://github.com/shrankhalalala/lsmkv/actions/runs/49145072035)
+
+### Fresh regression results
+
+Native macOS 27.2.1 ARM64, Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. The ordinary suites each ran 98 unit, 18 integration, eight reference model and two seeded differential cases. The four local preset runs and the separate Debug process-crash suite had zero failures and skips, with no reported sanitizer findings. Hosted Linux results above were inspected separately.
+
+| Suite | Passed | CTest wall time |
+| --- | ---: | ---: |
+| Debug | 126 | 6.08 s |
+| Release | 126 | 2.74 s |
+| ASan + UBSan | 126 | 15.31 s |
+| TSan | 126 | 39.70 s |
+| Debug opt-in process crash | 17 | 2.05 s |
+
+Two direct Release differential runs each passed one million generated API calls and five reopens. All generated writes used `sync=false`. The driver reported these durations and process peak RSS while the two runs were executed concurrently. Values represent regression evidence, with no comparison between seeds or to earlier timings. An initial run of seed 1103 reached its full successful workload summary, but the macOS `/usr/bin/time -l` wrapper returned an error reading `kern.clockrate` inside the sandbox. The direct rerun exited successfully and supplies the figures below.
+
+| Seed | API calls | Mutations | Final WAL bytes | Elapsed | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1103 | 1,000,000 | 1,252,409 | 44,232,621 | 11.2952 s | 233,947,136 |
+| 84589 | 1,000,000 | 1,250,995 | 44,225,994 | 11.2446 s | 233,717,760 |
+
+Commands used from the repository root follow. Ensure Ninja is on PATH. Clean rebuilds used the local CMake dependency source trees for the pinned GoogleTest and Google Benchmark inputs. CMake reported the benchmark source override as unused on non-Release configurations. Logs are under the corresponding ignored build directories.
+
+```sh
+git ls-remote origin refs/heads/main refs/heads/milestone/m2 refs/tags/m1 'refs/tags/m1^{}'
+git rev-list --left-right --count main...origin/main
+git switch -c milestone/m2 main
+for preset in debug release asan-ubsan tsan; do
+  out="build/$preset/m20-baseline"
+  cmake --preset "$preset" --fresh -DLSMKV_ENABLE_CRASH_TESTS=OFF \
+    -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src" \
+    -DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build/release/_deps/googlebenchmark-src" \
+    > "$out-configure.log" 2>&1 &&
+  cmake --build --preset "$preset" --clean-first > "$out-build.log" 2>&1 &&
+  ctest --preset "$preset" -j1 > "$out-ctest.log" 2>&1 || exit
+done
+cmake --preset debug -B build/m20-crash -DLSMKV_ENABLE_CRASH_TESTS=ON \
+  -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src" \
+  > build/m20-crash-configure.log 2>&1
+cmake --build build/m20-crash --parallel 2 > build/m20-crash-build.log 2>&1
+ctest --test-dir build/m20-crash -L crash -j1 --output-on-failure > build/m20-crash-ctest.log 2>&1
+build/release/tests/lsmkv_differential --tier 1m --seed 1103 > build/release/m20-baseline-million-1103-direct.log 2>&1
+build/release/tests/lsmkv_differential --tier 1m --seed 84589 > build/release/m20-baseline-million-84589.log 2>&1
+git diff --check
+git diff --exit-code m1 -- PROJECT_A_LSM_KV_SPEC.md include src tests tools CMakeLists.txt CMakePresets.json .github/workflows
+```
+
+### Initial specification and review handoff
+
+The M1 implementation supplies the comparator, checked sequence ranges, prepared atomic publication, generic WAL framing, three-way MemTable lookup and file barriers. M2 must add pinned state, seeded multi-WAL replay, durable file publication and manifest-aware namespace validation. The initial review covered the proposed SSTable and manifest encodings, flush and recovery states, crash matrix and phase gates. At that point, open decisions included M1 adoption without M1-reader downgrade after publication, the inherited LOCK-only failure policy, Bloom sequencing and the stated format bounds and verification policies. M2.1 awaits authorization. [Storage design](m2-storage-spec.md) · [Wire formats](file_formats.md#m2-formats) · [Design decisions](design.md#m20-decisions)
+
+### Independent assessment
+
+Verified the original logs, eight published CI jobs and repository refs against the M1 merge during the review. Traced metadata writeback, root selection, migration, read ordering, waiter progress and resource limits. The original verdict was **REJECTED** for the first publication protocol. The first review required checksummed root selection, an explicit committed manifest extent and a decision on the durable active-WAL boundary. The review records the candidate protocol and required crash matrix. Documentation corrections clarify bootstrap, format bounds, ownership and phase gating. M2.1 remained outside the review scope. [Independent M2.0 assessment](m2-architecture-review.md)
+
+### Owner-authorized remediation and final reassessment
+
+**ACCEPTED at the specification level.** The owner approved checksummed CURRENT, committed manifest extents, a durable active WAL endpoint, additional barriers, strict legacy adoption and fail-closed recovery of required data. The final protocol adds a checksummed settled guard to detect an older but checksum-valid CURRENT. An acknowledged synced batch follows WAL Sync, CURRENT replacement and directory sync, guard replacement and directory sync, and one in-memory watermark publication. A failed sync can have taken effect, so uncertainty stops mutation until Open. Legacy adoption performs no repair; the offline copy procedure handles suspicious WAL tails.
+
+The reassessment closes all original critical and high findings at the specification level, records all ten finding dispositions, and attaches a detailed crash matrix and phase tests. The expected cost is four extra sync barriers and 136 logical metadata payload bytes per synced batch. This is operation accounting, with runtime and filesystem amplification reserved for measurement. Physical power loss and coherent rollback of both metadata files remain explicit model limitations.
+
+Remediation verification includes standalone golden-record byte and CRC checks, rejection of 1,088 individual bit flips, and a finite check of 16 reachable publication/acknowledgement states. Also verified document links, whitespace, and source/ref equivalence against M1. M1 runtime evidence remains the earlier baseline. The owner accepted this specification and authorized closure with a local documentation checkpoint on `milestone/m2`. M2.1 awaits explicit owner authorization. [Final assessment](m2-architecture-review.md) · [Storage contracts](m2-storage-spec.md) · [Wire formats](file_formats.md#m2-formats)
+
+## M2.1 · Data block codec and restart seeks
+
+Started from clean `milestone/m2` at accepted M2.0 checkpoint `0fc929be8d25ecac0e4edab2afc6e34a100a8b1d`. Verified the local author and the M0/M1 tags and backup stash. The implementation reuses M1's internal-key validator and comparator, canonical fixed and variable-width codecs, CRC32C, Slice and Status. The wire format and project specification are unchanged.
+
+### Interfaces and scope
+
+- `src/table/block_builder.{h,cc}` owns one data payload under construction. `Add` validates comparator order, value type, restart state, and the size of the eventual trailer before changing the entry stream. `Finish` consumes the builder and replaces the caller's output only on success.
+- `src/table/block.{h,cc}` validates a borrowed immutable payload via `Block::Open`. `BlockCursor` supports First, Seek, Next, Valid and status. Seek binary-searches in-place restart keys, then walks to the lower bound. The cursor owns its reconstructed key and borrows its value. Normal EOF stays OK and invalidates the position. A failed Open preserves the previous output.
+- `src/table/block_format.{h,cc}` handles canonical BlockHandle bytes and the standalone five-byte trailer. The trailer verifies masked CRC32C over payload then compression type before reporting an unsupported type. No table framing or index block implementation is part of this phase.
+- `tests/unit/block_test.cc` adds 13 GoogleTest cases. The root and test CMake files register the sources and use the existing library/test instrumentation. Format and ownership notes are in [file formats](file_formats.md#sstable-v1-layout) and [design decisions](design.md#m21-block-ownership-and-validation).
+
+### Acceptance matrix
+
+| M2.1 criterion | Evidence |
+| --- | --- |
+| Golden bytes and independent decoding | Literal 19-byte minimum payload, binary history payload with two restarts, independently encoded 127/128 length transitions, long shared-prefix varint, handles, and exact five-byte CRC trailer. Golden blocks are checked against builder output and decoded independently. |
+| Comparator order, binary values, versions and tombstones | Preserved min/max sequences, zero bytes, empty values and tombstones. Duplicate or out-of-order input, unsupported record types and nonempty tombstones are rejected. |
+| Seek and traversal | The golden history tests cover exact and missing keys, before/after boundaries, repeated seeks, a real restart, variable restart spacing, long prefixes, deletion versions and a sequence-zero seek. Randomized lower bounds use a reference sorted vector and the M1 comparator. |
+| Checked format and allocation limits | Exact 65 MiB block payload with a 64 MiB value and max internal key. Excess input is rejected. The decoder checks restart geometry, canonical integer encodings, framing, reconstructed key lengths, type and ordering. Tests include 30 malformed fixtures, all 19 strict prefix cuts of the minimum block, and an excessive 65,536-entry restart span both at EOF and before another restart. |
+| Failure and status behavior | A failed Add leaves earlier entries buildable. Failed Finish, handle decode and Open preserve their outputs. The trailer distinguishes corrupt bytes from a checksummed unsupported codec. |
+| Seeded comparison and mutation | Seeds 1103, 84589 and 0x67B2 cover 72 datasets across six restart intervals, 6,912 inserted and traversed entries, 9,216 reference seeks, and 768 mutation cases. The mutations include 384 payload bit flips tested against the original trailer and 384 truncations. Structurally valid changed payloads are traversed and checked. |
+
+The block reader intentionally does not own or copy the payload. Callers must retain immutable bytes while any block or cursor uses them. Structural validity alone does not detect mutations that produce different legal data. The standalone trailer check covers that case when metadata supplies a checksum. M2.2 will own file placement, checking handles against file geometry and coupling CRC verification to reads. No benchmark or physical power-loss result is claimed.
+
+### Verification results
+
+Native macOS ARM64 27.2.1 with Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. Each run included all 126 ordinary M1 cases, all 13 M2.1 cases and the 17 opt-in M1 process-crash cases. There were no skips, compiler warnings or sanitizer findings. Clang static analysis returned zero diagnostics in all three new translation units. Linux was not run.
+
+| Preset | Passed | Failed | Skipped | CTest wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Debug | 156 | 0 | 0 | 6.69 s |
+| Release | 156 | 0 | 0 | 3.35 s |
+| ASan + UBSan | 156 | 0 | 0 | 16.63 s |
+| TSan | 156 | 0 | 0 | 45.54 s |
+
+The Release M1 differential driver passed two one-million-call runs with five reopens each. Seed 1103 took 10.7002 s with 233,865,216 bytes peak RSS. Seed 84589 took 11.5365 s with 233,652,224 bytes peak RSS. Separate runs of the exact-cap block case used 262,520,832 bytes peak RSS under ASan+UBSan and 281,460,736 bytes under TSan, from macOS `RUSAGE_CHILDREN.ru_maxrss`. The differential driver measures the existing M1 API path. Neither timing measures M2 SSTable I/O.
+
+The following commands ran from the repository root with Ninja on PATH and the pinned dependency source trees already available under `build/`.
+
+```sh
+for preset in debug release asan-ubsan tsan; do
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src")
+  if [ "$preset" = release ]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build/release/_deps/googlebenchmark-src")
+  fi
+  cmake --preset "$preset" "${args[@]}" > "build/$preset/m21-configure.log" 2>&1
+  cmake --build --preset "$preset" > "build/$preset/m21-build.log" 2>&1
+  ctest --preset "$preset" -j1 > "build/$preset/m21-ctest.log" 2>&1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed" > "build/release/m21-million-$seed.log" 2>&1
+done
+for preset in asan-ubsan tsan; do
+  python3 - "$preset" <<'PY'
+import resource, subprocess, sys
+preset = sys.argv[1]
+subprocess.run([f"build/{preset}/tests/lsmkv_unit_tests", "--gtest_filter=DataBlockTest.MaximumKeyValueAndExactBlockCap"], check=True)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+PY
+done
+clang-format --dry-run --Werror src/table/block*.h src/table/block*.cc tests/unit/block_test.cc
+for source in src/table/block.cc src/table/block_builder.cc src/table/block_format.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m21-$(basename "$source" .cc).plist"
+done
+git diff --check
+```
+
+No wire or architectural deviations were identified. The phase implements standalone data blocks and codecs, with the M1 database path unchanged. **Implementation handoff verdict — READY FOR INDEPENDENT ASSESSMENT.** At handoff the changes were uncommitted on `milestone/m2`.
+
+### Independent assessment and closure
+
+**ACCEPTED.** The assessment reproduced and corrected a moved-cursor validity defect, repeated work over long compressed prefixes, and a GCC warning in the mutation test. Three targeted tests bring the M2.1 total to 16. The wire format and M1 behavior remain intact. All ten independent macOS and Linux configurations passed 159 tests each, including the complete opt-in process-crash suite, with zero failures, skips or sanitizer findings. The six additional Release differential runs passed one million calls and five reopens each. Emulated x86-64 sanitizer presets and native x86-64 were not exercised and are outside the M2.1 gate. [Findings, acceptance matrix, commands and exact results](m2-1-assessment.md)
+
+The local checkpoint is authorized by the accepted assessment. M2.2 awaits explicit authorization.
+
+## M2.2 · Standalone SSTable construction and reading
+
+Started from clean `milestone/m2` at accepted M2.1 checkpoint `854ff4e0465784c50df7e06f646de33be08cbb00`, with the verified local author and unchanged M0/M1 tags and stash. The [M2.0 contract](m2-storage-spec.md#implementation-dependency-graph-and-acceptance) and [accepted wire format](file_formats.md#sstable-v1-layout) remain authoritative.
+
+`src/table/table_builder.{h,cc}` streams finalized data blocks to a borrowed exclusive append handle and finishes with a checked index and footer. Add distinguishes accepted input, capacity rollover with unconsumed input, and terminal error. Finish reports file size, entry count, block count, key and sequence bounds. The caller owns sync, close and cleanup, including partial files. `src/table/table.{h,cc}` owns a random-access handle and eagerly validates footer, index, checksum and file geometry. Its forward cursor pins the table, owns one stable data buffer and supports repeated lower-bound seeks. `InternalGet` distinguishes absence, a tombstone, and a value including an empty value within this one table. `Verify` reads every block and computes actual extrema and counts. The raw footer and extent helpers are in `src/table/table_format.{h,cc}`.
+
+The M2.1 block codecs and builder now support the index role and nonmutating size projections while retaining the M2.1 cursor and dense-prefix fixes. `tests/unit/table_test.cc` adds 14 tests using literal golden bytes, an independent binary fixture encoder and CRC, Env and instrumented I/O doubles. The two CMake source lists register the implementation and tests. Design and format updates record ownership and validation scope. Database publication, the M1 API path and the project specification are unchanged.
+
+### Acceptance matrix
+
+| M2.2 gate | Evidence |
+| --- | --- |
+| Streaming standalone builder, exact wire bytes | Literal published 98-byte golden and independently framed multiblock golden both match writer and reader. Fixtures cover the filter sentinel, footer masking and magic, canonical handles and restart blocks. |
+| Target size, oversized valid entry, file and index bounds | Exact normal target, just below it, max key and 64 MiB value, exact 256 MiB file, and 16 MiB index-cap rollover. The file-cap test counts writes without retaining the table. The pending entry is retried in a new table. Empty, duplicate, out-of-order and repeated finalization cases return errors. |
+| Index boundaries and standalone ordering | Exact or shortened separators follow the accepted rule. Tests exercise a legal unshortened separator, the shortened-key gap, split history and tombstones, sparse sequence sets, binary keys, and min/max sequences. The reader preserves historical entries and returns ordered lower bounds. |
+| Eager metadata and lazy block verification | Footer, magic, version, padding, trailers, handle decoding, numeric overflow, contiguity, extents and index order are checked. Open reads footer and index. A positioned seek in the three-block counting fixture reads one data block, and a seek after the final boundary reads none. Traversal and Verify surface later-block failures and cross-block ordering defects. |
+| Error handling and ownership | The Env test reopens a table and keeps a cursor valid after the reader handle is released. A moved-from cursor is invalid. Test doubles inject size, append and read failures, including short reads and an incorrect successful short append. Finish detects the incomplete output extent. File sync and partial cleanup remain caller responsibilities. |
+| Independent ordered reference and mutated files | Seeds 2203, 48271 and 0xBAD5. Across four block targets, 36 tables, 3,456 traversed entries, 4,608 reference seeks and 432 single-bit file changes per configuration. Invalid metadata and data are rejected at Open or Verify, depending on which bytes were touched. |
+
+### Resource and read-cost observations
+
+A native Release probe used the POSIX Env, 48-byte binary user keys with eight versions each, 128-byte values, default 4 KiB blocks, and an isolated temporary file per size. Construction includes Finish and close. Open and reads used a counting random-access handle. Each scan checked its entry count and 2,000 exact seeks checked the returned key. These are single local sanity observations with warm filesystem cache and no durability sync.
+
+| Entries | File bytes | Data blocks | Build ms | Open reads / bytes | Exact-seek reads / ms | Scan reads / ms | Process peak RSS bytes |
+| ---: | ---: | ---: | ---: | --- | --- | --- | ---: |
+| 8,192 | 1,179,799 | 293 | 12.43 | 2 / 6,004 | 2,000 / 7.90 | 293 / 1.01 | 1,966,080 |
+| 65,536 | 9,439,581 | 2,341 | 54.38 | 2 / 49,190 | 2,000 / 7.36 | 2,341 / 8.03 | 2,097,152 |
+
+Open read only the footer and framed index, with index bytes growing alongside block count. Exact seeks loaded one data block each, and traversal loaded each block once. Memory depends on the index, active cursor buffers, output buffers and entry sizes. The isolated maximum-entry round trip used 382,255,104 bytes peak RSS under ASan+UBSan and 287,080,448 under TSan. The 256 MiB byte-counting rollover case used 204,652,544 bytes under Release. RSS is macOS `RUSAGE_CHILDREN.ru_maxrss`, measured in a fresh process for each case. The probe source and log are in the ignored `build/release/m22-probe.cc` and `build/release/m22-probe.log`.
+
+### Verification commands
+
+Native runs used macOS ARM64 27.2.1, Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. Commands ran from the repository root with Ninja on PATH and the existing pinned dependency sources.
+
+```sh
+for preset in debug release asan-ubsan tsan; do
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST="$PWD/build/debug/_deps/googletest-src")
+  if [ "$preset" = release ]; then
+    args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK="$PWD/build/release/_deps/googlebenchmark-src")
+  fi
+  cmake --preset "$preset" "${args[@]}" > "build/$preset/m22-configure.log" 2>&1
+  cmake --build --preset "$preset" > "build/$preset/m22-build.log" 2>&1
+  ctest --preset "$preset" -j1 > "build/$preset/m22-ctest.log" 2>&1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed" > "build/release/m22-million-$seed.log" 2>&1
+done
+clang-format --dry-run --Werror src/table/*.cc src/table/*.h tests/unit/table_test.cc
+for source in src/table/block.cc src/table/block_builder.cc src/table/table.cc src/table/table_builder.cc src/table/table_format.cc; do
+  xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc "$source" -o "build/debug/m22-$(basename "$source" .cc).plist"
+done
+xcrun clang++ -std=c++17 -O2 -Iinclude -Isrc build/release/m22-probe.cc build/release/liblsmkv.a -o build/release/m22-probe
+for n in 8192 65536; do
+  python3 - "$n" <<'PY'
+import resource, subprocess, sys, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix="lsmkv-m22-") as path:
+    subprocess.run(["build/release/m22-probe", sys.argv[1], str(Path(path)/"probe.sst")], check=True)
+print("rss_bytes", resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+PY
+done
+git diff --check
+```
+
+The Linux builds used existing Docker Desktop verification environments with read-only source mounts. Ubuntu 24.04.5 had CMake 3.28.3, Ninja 1.11.1, GCC 13.3.0 for ordinary builds and Clang 18.1.3 for ARM64 sanitizers. Run the script below with `docker exec lsmkv-m16-arm64 bash -ec '<script>' bash debug release asan-ubsan tsan` and `docker exec lsmkv-m16-amd64 bash -ec '<script>' bash debug release`.
+
+```bash
+set -eu
+workspace=$(mktemp -d /tmp/lsmkv-m22.XXXXXX)
+cd "$workspace"
+cp -R /source/CMakeLists.txt /source/CMakePresets.json /source/include /source/src /source/tests .
+for input in CMakeLists.txt CMakePresets.json include src tests; do diff -qr "$input" "/source/$input"; done
+for preset in "$@"; do
+  unset CC CXX
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  case "$preset" in
+    release) args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src) ;;
+    asan-ubsan|tsan) export CC=clang-18 CXX=clang++-18 ;;
+  esac
+  mkdir -p "build/$preset"
+  cmake --preset "$preset" "${args[@]}" > "build/$preset/m22-configure.log" 2>&1
+  cmake --build --preset "$preset" > "build/$preset/m22-build.log" 2>&1
+  ctest --preset "$preset" -j1 > "build/$preset/m22-ctest.log" 2>&1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed" > "build/release/m22-million-$seed.log" 2>&1
+done
+for input in CMakeLists.txt CMakePresets.json include src tests; do diff -qr "$input" "/source/$input"; done
+```
+
+### Regression results and handoff
+
+| Environment | Preset | Passed | Failed | Skipped | CTest wall time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | Debug | 173 | 0 | 0 | 7.57 s |
+| Native macOS ARM64 | Release | 173 | 0 | 0 | 3.59 s |
+| Native macOS ARM64 | ASan + UBSan | 173 | 0 | 0 | 23.37 s |
+| Native macOS ARM64 | TSan | 173 | 0 | 0 | 62.78 s |
+| Ubuntu ARM64, Docker VM | Debug | 173 | 0 | 0 | 4.40 s |
+| Ubuntu ARM64, Docker VM | Release | 173 | 0 | 0 | 1.19 s |
+| Ubuntu ARM64, Docker VM | ASan + UBSan | 173 | 0 | 0 | 14.21 s |
+| Ubuntu ARM64, Docker VM | TSan | 173 | 0 | 0 | 28.29 s |
+| Ubuntu x86-64, emulated in Docker VM | Debug | 173 | 0 | 0 | 18.09 s |
+| Ubuntu x86-64, emulated in Docker VM | Release | 173 | 0 | 0 | 7.02 s |
+
+Each configuration ran 126 ordinary M1 tests, 17 opt-in M1 process-crash tests, 16 M2.1 tests and 14 M2.2 tests. All 1,730 executions passed with zero reported sanitizer findings or build warnings. Clang static analysis reported zero diagnostics in the five checked translation units. Native Linux x86-64 and emulated x86-64 sanitizer presets were not exercised.
+
+| Release differential environment | Seed | API calls | Reopens | Elapsed | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | 1103 | 1,000,000 | 5 | 11.8736 s | 233,799,680 |
+| Native macOS ARM64 | 84589 | 1,000,000 | 5 | 14.2728 s | 233,439,232 |
+| Ubuntu ARM64, Docker VM | 1103 | 1,000,000 | 5 | 12.0575 s | 243,331,072 |
+| Ubuntu ARM64, Docker VM | 84589 | 1,000,000 | 5 | 11.3893 s | 243,081,216 |
+| Ubuntu x86-64, emulated in Docker VM | 1103 | 1,000,000 | 5 | 12.8137 s | 247,320,576 |
+| Ubuntu x86-64, emulated in Docker VM | 84589 | 1,000,000 | 5 | 12.2837 s | 247,205,888 |
+
+No wire or architectural deviations were identified. Table Open intentionally leaves unread data blocks unverified. Use full Verify for whole-file validation. The accepted durability barriers for database publication are outside the standalone writer. **Implementation handoff verdict — READY FOR INDEPENDENT ASSESSMENT.** At handoff the changes were uncommitted on `milestone/m2`.
+
+
+### Independent assessment and closure
+
+**ACCEPTED.** Independent review fixed oversized cursor buffer retention and a stale position after seeking with an unassigned internal key. Five targeted tests bring M2.2 to 19 cases. Verified the published golden table, independently checksummed structural failures, the specified lazy validation boundary, repeated Verify, checked I/O and cross-block history. The wire format, M1 path and public API remain intact. All ten independent configurations passed 178 tests each, including the 17 opt-in process-crash cases, with zero failures, skips or sanitizer findings. Six Release differential runs each passed one million calls and five reopens. [Findings, acceptance matrix, I/O measurements and commands](m2-2-assessment.md)
+
+The accepted assessment authorizes the local checkpoint. M2.3 awaits explicit authorization.
+
+## M2.3 — Standalone SSTable verification utility
+
+Implementation started from clean branch `milestone/m2` at the accepted M2.2 checkpoint `c0e282670f0c12ce30f0aa2727e2a67b8ec8d2ef`. Its ancestry includes M2.1 `854ff4e0465784c50df7e06f646de33be08cbb00`, M2.0 `0fc929be8d25ecac0e4edab2afc6e34a100a8b1d`, and M1 `526b2a37e760e01f078e0d271ef21a4fdc0d0b0d`. The repository-local author is Shrankhala Singh <167643210+shrankhalalala@users.noreply.github.com>.
+
+The root build adds a standalone C++17 `sst_dump` target linked to the existing library and build options. The command opens a single file through the production Env, calls `Table::Verify`, and emits the complete version 1 summary after verification. The table and its read descriptor are owned by the reader and released by RAII on success and error. The command reuses the accepted reader's resident index and per-block traversal, so the working set depends on the index and largest visited block. Key formatting uses a 512-byte stack buffer. There are no deviations from the accepted M2.3 gate. [Accepted gate](m2-storage-spec.md#implementation-dependency-graph-and-acceptance) · [Operator guide](sst-dump.md)
+
+### Acceptance evidence
+
+| Gate | Evidence |
+| --- | --- |
+| Standalone, shared reader | `sst_dump --verify FILE` calls `Table::Open` and `Table::Verify`. The CLI relies on the existing format and public API. |
+| Full verification before status 0 | The executable rejects a damaged later block and checksum-valid index inconsistencies. Shallow Open and indexed lookup intentionally validate only the structures they read. |
+| Verified summary | The published 98-byte fixture checks the exact stdout. A separate two-block fixture checks multi-block summaries. Sequence extrema and boundary records retain historical versions and tombstones. |
+| Binary safety | Lowercase `0x`-prefixed hexadecimal encodes the entire boundary key. Tests cover empty keys and values, control bytes, non-UTF-8, a 64 KiB key, and a 64 MiB binary value. The summary omits value bytes. Error paths escape control bytes, quotes and backslashes. |
+| Streams and status | Help writes syntax to stdout. Usage errors return 2 with syntax on stderr. Missing, permission-denied, non-regular, truncated, corrupt and unsupported inputs return 1 with diagnostics and empty stdout. Closed output pipes return 1, and Linux `/dev/full` exercises write failure. |
+| Corruption | Deterministic fixtures exercise framing, footer, CRCs, block extents, malformed records, cross-block order, wrong separators and a future format version. The published fixture is independent of the builder. |
+| Read-only | Repeated success and failure tests compare file bytes and directory entries. The tool opens a read-only descriptor and has no DB handle or DB lock. Ordinary access-time updates are possible. |
+| Resource and scope | The native large-file probe checks complete output and measures peak RSS. The seven subprocess tests and the regression matrix exercise the existing reader, M1 engine and process-crash suite. |
+
+Version 1 requires a nonempty table. The zero-byte fixture is rejected as corruption. Verification expects a stable SSTable and cannot authenticate a structurally valid, checksummed replacement. The accepted table reader's lazy-lookup boundary is documented in the operator guide. The permission-denial assertion runs as a non-root user on macOS and is bypassed in the root-run Linux containers. Linux x86-64 runs use emulation, with sanitizer coverage provided by the ARM64 environments.
+
+### Resource probe
+
+The Release builder generated a 69,938,474-byte table with 773 data blocks and 4,097 records. It contains 4,096 versions of a 192-byte user key, including a tombstone every 17 sequences, and a record with a 64 KiB key and a 64 MiB binary value. A fresh Python process per preset timed `build/<preset>/sst_dump --verify "$fixture"` and measured the child's peak RSS with `resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss` on macOS. Each run emitted 131,715 bytes of stdout, preserved the input SHA-256, returned 0 and produced empty stderr. These timings are local observations.
+
+| Native macOS ARM64 preset | Peak RSS bytes | Elapsed |
+| --- | ---: | ---: |
+| Debug | 69,451,776 | 0.133 s |
+| Release | 69,517,312 | 0.043 s |
+| ASan + UBSan | 95,436,800 | 0.641 s |
+
+### Regression commands
+
+The native matrix ran on macOS ARM64 with Apple Clang 21.0.0, CMake 4.3.3 and Ninja 1.13.2. Ninja was on `PATH` and FetchContent used the existing dependency checkouts. The standalone-target build and focused executable suite used `cmake --build --preset debug --target sst_dump` and `ctest --preset debug -R '^SstDumpTest\\.' --output-on-failure`. The full native run used the following commands.
+
+```bash
+for preset in debug release asan-ubsan tsan; do
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON "-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=$PWD/build/debug/_deps/googletest-src")
+  if [ "$preset" = release ]; then
+    args+=("-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=$PWD/build/release/_deps/googlebenchmark-src")
+  fi
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1
+done
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed"
+done
+clang-format --dry-run --Werror tools/sst_dump.cc tests/integration/sst_dump_test.cc
+xcrun clang++ --analyze -std=c++17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinclude -Isrc tools/sst_dump.cc -o build/debug/m23-sst-dump.plist
+git diff --check
+```
+
+The Linux builds ran in existing Ubuntu 24.04.5 containers with CMake 3.28.3, Ninja 1.11.1 and a read-only `/source` mount. GCC 13.3.0 built the ordinary presets. Clang 18 built the ARM64 sanitizer presets. Run the following script with `docker exec lsmkv-m16-arm64 bash -ec '<script>' bash debug release asan-ubsan tsan` or `docker exec lsmkv-m16-amd64 bash -ec '<script>' bash debug release`.
+
+```bash
+set -eu
+workspace=$(mktemp -d /tmp/lsmkv-m23.XXXXXX)
+cd "$workspace"
+cp -R /source/CMakeLists.txt /source/CMakePresets.json /source/include /source/src /source/tests /source/tools .
+for input in CMakeLists.txt CMakePresets.json include src tests tools; do diff -qr "$input" "/source/$input"; done
+for preset in "$@"; do
+  unset CC CXX
+  args=(-DLSMKV_ENABLE_CRASH_TESTS=ON -DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/source/build/debug/_deps/googletest-src)
+  case "$preset" in
+    release) args+=(-DFETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK=/source/build/release/_deps/googlebenchmark-src) ;;
+    asan-ubsan|tsan) export CC=clang-18 CXX=clang++-18 ;;
+  esac
+  cmake --preset "$preset" "${args[@]}"
+  cmake --build --preset "$preset"
+  ctest --preset "$preset" -j1
+done
+status=0
+build/release/sst_dump --help >/dev/full 2>build/release/m23-full.log || status=$?
+test "$status" -eq 1
+grep -F 'failed to write standard output' build/release/m23-full.log
+for seed in 1103 84589; do
+  build/release/tests/lsmkv_differential --tier 1m --seed "$seed"
+done
+for input in CMakeLists.txt CMakePresets.json include src tests tools; do diff -qr "$input" "/source/$input"; done
+```
+
+### Regression results and handoff
+
+| Environment | Debug | Release | ASan + UBSan | TSan |
+| --- | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | 7.60 s | 3.79 s | 26.25 s | 66.51 s |
+| Ubuntu ARM64, Docker VM | 4.70 s | 1.22 s | 16.01 s | 36.59 s |
+| Ubuntu x86-64, emulated in Docker VM | 21.52 s | 8.28 s | — | — |
+
+Each reported CTest run passed 185 tests, including seven CLI tests, 17 opt-in process-crash tests, and the 10,000-call differential workloads with seeds 1103 and 84589. These fresh runs totaled 1,850 passes, with zero failures, skips, sanitizer findings or compiler warnings. ClangFormat, Clang static analysis and the whitespace check passed.
+
+| Release differential environment | Seed | API calls | Reopens | Elapsed | Peak RSS bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native macOS ARM64 | 1103 | 1,000,000 | 5 | 14.8227 s | 233,701,376 |
+| Native macOS ARM64 | 84589 | 1,000,000 | 5 | 14.2388 s | 233,619,456 |
+| Ubuntu ARM64, Docker VM | 1103 | 1,000,000 | 5 | 13.8933 s | 243,326,976 |
+| Ubuntu ARM64, Docker VM | 84589 | 1,000,000 | 5 | 12.1876 s | 243,081,216 |
+| Ubuntu x86-64, emulated in Docker VM | 1103 | 1,000,000 | 5 | 13.2308 s | 247,320,576 |
+| Ubuntu x86-64, emulated in Docker VM | 84589 | 1,000,000 | 5 | 12.3148 s | 247,205,888 |
+
+**Implementation handoff verdict — READY FOR INDEPENDENT ASSESSMENT.** Seven M2.3 files remain unstaged on `milestone/m2`. The accepted checkpoints, M0/M1 tags and stash were verified at their starting object IDs.
+
+### Independent assessment and closure
+
+**ACCEPTED.** The independent review documented the stable-file boundary, added exact executable coverage for interior sequence extrema across blocks, and bounded the CLI CTest cases to 30 seconds. The CLI and accepted production reader required no fixes. Ten fresh configurations passed 186 tests each, including eight CLI tests and 17 opt-in process-crash tests, with zero failures, skips, compiler warnings or sanitizer findings. Six additional Release differential runs each completed one million calls and five reopens. The assessment verified partial and failed stdout writes, permission denial under non-root users, filesystem error propagation and input preservation. The published wire format, public API and M1 database path are preserved. M2.4 awaits explicit authorization. [Independent assessment, exact commands and results](m2-3-assessment.md)
+
+## M2.4 · Version metadata and durable publication
+
+M2.4 started from clean `milestone/m2` at accepted M2.3 `77a88722e209556f37ccad7f9bc22b49059c372c`. The private metadata layer now implements canonical names, checked allocation floors, immutable Versions, all seven MANIFEST record types, committed-prefix replay, and the two checksummed 68-byte root envelopes. The publisher checks the exact append extent and installs the prepared Version only after both prescribed root replacement barriers. A failed publication latches its error and preserves the previous pin and on-disk evidence for recovery. A rooted reopen requires a fresh snapshot before admitting live edits.
+
+Sixteen metadata tests cover manual golden fixtures, all 1,088 single-bit root/guard changes, committed and unpublished bytes, stale metadata, ID exhaustion, real POSIX metadata barriers and injected failures. The recording tests exercise 72 before/after failures and two short/zero-success write cases per configuration. The public DB path still uses M1. Durable WAL metadata is represented and checked, with WAL contents, adoption, flush orchestration, and integrated crash qualification scheduled for later phases. Coherent rollback of the root and guard remains outside the independently detectable failure model. [Interfaces, acceptance matrix, crash-scenario mapping and verification commands](m2-4-implementation.md)
+
+**READY FOR INDEPENDENT ASSESSMENT.** The final ten-configuration matrix passed 202 tests per configuration, totaling 2,020 executed tests. There were zero failures, skips, compiler warnings or sanitizer findings. Six Release differential runs each completed one million calls and five reopens. M2.4 remains unstaged at the M2.3 checkpoint. [Final matrix and timings](m2-4-implementation.md#final-regression-matrix)
+
+### Independent assessment and closure
+
+**ACCEPTED.** The assessment closed one high, one medium, and one low finding. Env exceptions now latch after persistence starts, rooted staging cleanup checks refresh capacity, and replay classifies a second SnapshotBegin as invalid interleaving. Added 46 before/after Flush cases and exact operation traces. The independent matrix passed 205 tests per configuration across ten configurations, including 19 metadata and 17 opt-in process-crash cases, with zero failures, skips, compiler warnings or sanitizer findings. Six Release differential runs passed one million calls and five reopens each. The binary formats, public API and M1 DB path remain intact. M2.5 awaits explicit authorization. [Independent assessment, fault matrix and commands](m2-4-assessment.md)
+
+## M2.5 · Private M1 adoption, multi-WAL recovery and integrated Get
+
+M2.5 starts at accepted M2.4 `b4216574e5a88a425f1daf4cab73a0273f55757d`. The private recovered read handle classifies under the legacy LOCK, validates legacy WAL1 byte-for-byte, checks authoritative SSTables and the exact active WAL fence, and replays the sealed and active roles at original sequences. Native repair uses the inspected append handle. A fresh guarded snapshot persists the allocation floor before obsolete numbered cleanup. The read view pins immutable sources and opens at most one candidate SSTable at a time. Public Open remains M1, and the M2.5 private path has no write surface.
+
+Coverage includes the published M1 compatibility binary, both lock acquisition orders, historical read parity, required file damage, the lazy and full SSTable verification split, and modeled failures around the recovery and publication boundaries. [Implementation, test coverage, and commands](m2-5-implementation.md)
+
+**READY FOR INDEPENDENT ASSESSMENT.** The final matrix passed 225 tests per configuration across ten configurations, with zero failures, skips, compiler warnings or sanitizer findings. All six M1 Release million-call runs and the separate private read/reopen workloads passed. M2.5 remains unstaged at the M2.4 checkpoint. [Exact matrix and timings](m2-5-implementation.md#final-regression-matrix)
+
+### Independent assessment and closure
+
+**ACCEPTED.** The review reproduced and fixed one high-severity source-ownership defect. Native recovery now anchors transient SSTable reads to the absolute spelling captured at Open. A working-directory change can no longer redirect reads from the locked database. Added generated histories, clean padding and header-only FIRST fence cases, direct final-guard barrier faults and short backing-read assertions. Ten fresh configurations passed 229 tests each, including 24 M2.5 cases and 17 opt-in M1 process-crash cases. The fixed and generated private suites matched 280,000 historical reads across 180 Opens. All six public M1 million-call Release runs passed. Independent published-M1 fixtures retained their sequence and byte identity, and the original M1 binary rejected them after adoption. M2.6 awaits authorization. [Independent assessment, fault evidence and exact commands](m2-5-assessment.md)
+
+## M2.6 · Private write, rotation and flush lifecycle
+
+The original M2.6 brief asked for premature public activation. The conflict was identified before source changes or test execution. The owner approved preserving the accepted M2.0 phase gates without architecture or wire-format changes. Starting at accepted M2.5 `68f14c04c04481681f3210a3197845c7649575eb`, M2.6 implements the full private write and flush lifecycle. M2.7 remains responsible for integrated crash and fault qualification. M2.8 owns public activation and final milestone acceptance.
+
+The live handle reuses M2.5 recovery, serializes writes and metadata publication, and freezes and flushes one sealed MemTable at a time. Sync acknowledgement follows the WAL, CURRENT and guard barriers. Readers pin one watermark and source inventory across transitions, and retirement follows guard settlement. [Implementation and verification](m2-6-implementation.md)
+
+**READY FOR INDEPENDENT ASSESSMENT.** The final matrix passed 250 tests in each of ten configurations, including 17 M1 process-crash cases per configuration, with zero failures, skips, compiler warnings or sanitizer findings. Six private Release million-call runs each completed 26 rotations, 26 flushes, five reopens and verification of 26 SSTables. Six separate public M1 million-call runs passed. The private million-call runs preceded the final empty-arena failure-path refinement, which is covered by the complete final matrix. The changes remain unstaged at the accepted M2.5 checkpoint. [Verification matrix and commands](m2-6-implementation.md#final-regression-matrix)
+
+### Independent assessment and closure
+
+**ACCEPTED.** The review reproduced the earlier empty-arena preparation defect and confirmed the final correction. A new regression verifies that failure on a later rollover output preserves the sealed WAL and prevents partial SSTable authority. The independent final-source matrix passed 251 tests in each of ten configurations, including 170 total M1 process-crash executions. Six private and six public final-source million-call Release runs passed. The private runs each completed 26 rotations, 26 flushes, five reopens, and full verification of all 26 SSTables. The native probe verified the five 54 MiB versions across two files before flush, after flush and after reopen. Public Open remains on M1. M2.7 requires separate authorization. [Independent assessment and reproduction commands](m2-6-assessment.md)
+
+
+## M2.7 · Private crash and fault qualification
+
+Resumed from accepted M2.6 `8be1ca60f037719616ea11e15fa6cb91b4484fd4` and the verified 439-test Debug handoff. The existing process harness remains in place. This phase adds a persistence journal with separate byte, extent and namespace outcomes, verifies a rebooted sealed generation before admitting later writes, and checks the published M1 fixture independently. No engine source, public API, wire format or phase gate changed.
+
+**READY FOR INDEPENDENT ASSESSMENT.** The pre-remediation source passed 448 tests in each of ten configurations, with zero failures, skips, compiler warnings or sanitizer findings. The matrix includes 1,890 private M2 process cases, 170 public M1 process cases and 80 persistence-model test executions. All twelve Release million-call workloads passed on that digest. Each private run completed 26 rotations, 26 flushes, five reopens and verification of all 26 SSTables. [Exact commands, crash matrix and results](m2-7-implementation.md#final-platform-matrix)
+
+### Readiness remediation
+
+**READY FOR MILESTONE CLOSURE.** Both P2 findings are resolved. The modeled WAL retirement regression verifies the old and updated values, tombstone and companion write with both durable WAL bindings. Crash controllers and verifiers now share the actual database fixture through reaping and preserve it if the child's exit status cannot be confirmed. The corrected test-only source passed 216 tests each in native Debug and Release and 32 each in native ASan+UBSan, native TSan, Ubuntu ARM64 Debug and emulated x86-64 Debug. The earlier matrix and million-call runs are retained under their original source digest. Production storage semantics, formats and the public M1 Open path remain unchanged. [Remediation and corrected-source evidence](m2-7-readiness-review.md#p2-remediation)
+
+### Formal local closure
+
+**ACCEPTED FOR LOCAL MILESTONE CLOSURE.** The owner accepts the original matrix and differential results on their recorded digest and the 560 targeted passes on the corrected digest. The complete original matrix was not independently repeated on the corrected source. Full final-source qualification remains mandatory before M2 publication. Physical power-loss durability remains unverified, native x86-64 execution remains unavailable, and coherent rollback remains outside the independently detectable failure model. Public Open remains on M1. [Closure assessment and qualification exception](m2-7-assessment.md)
+
+## M2.8 · Public activation and final integrated qualification
+
+Public `DB::Open` now uses live M2 in the working tree. The public API exercises fresh creation, strict M1 adoption, guarded writes, L0 flush and reopen. The historical M1 opener remains available to its existing test suites through internal test access. The approved storage formats remain intact.
+
+**READY FOR INDEPENDENT ASSESSMENT.** M2.8 source digest `2e1e7839b640a7541f7a4164557f92ccb486f9eeedac06403e7a3203d5ecf65d` passed 4,570 tests across all ten requested configurations with zero reported failures, skips, compiler warnings or sanitizer findings. Six public M2, six private M2 and six historical M1 Release million-call runs passed. The M2 runs each completed 26 rotations, 26 flushes and five reopens. The driver and `sst_dump` verified all 312 emitted M2 tables. These results belong to M2.8. The two M2.7 digests retain their own earlier evidence. Independent assessment and publication authorization are pending. [Implementation and final-source qualification](m2-8-implementation.md)
+
+### Independent assessment
+
+**ACCEPTED.** The assessment reconciled the final-source matrix, Release trials and SST scans on the M2.8 digest. Fresh builds added 517 CTest passes across five configurations, two public Release million-call trials and 52 standalone SST scans. The published-M1 fixture retained all 71,808 original WAL bytes. Directed public probes verified worker-start failure, recovery after that failure, and error propagation for lazy SST validation. Both M2.7 corrections passed in fresh validation. The M2.7 qualification exception is discharged for this source. The owner authorized the local checkpoint. Publication requires separate authorization. [Independent assessment and reproduction commands](m2-8-assessment.md)
+
+### Publication CI remediation
+
+PR #2 exposed an undeclared standard-library dependency in the M2 integration tests on Ubuntu and a 15-minute job-limit cancellation on macOS TSan. The corrective checkpoint adds the required `<algorithm>` include and allows 40 minutes for macOS TSan only. The accepted M2.8 runs remain attributed to their original digest. The corrected candidate has its own targeted validation and requires all eight fresh pull-request CI jobs before merge review. [Publication remediation and source attribution](m2-publication-remediation.md)

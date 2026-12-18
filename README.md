@@ -2,22 +2,25 @@
 
 lsmkv is a C++17 embedded key-value store. Applications link it as a library and open a local database directory. The project implements database internals from scratch to make ordering, durability, recovery, and their costs observable.
 
-**M1 provides persistent, WAL-backed storage with an ordered, versioned MemTable.** It supports binary keys and values, ordered atomic write batches, concurrent readers, serialized writers, and one process owning a database directory at a time.
+**The M2.8 implementation connects public `DB::Open` to the M2 engine.** It supports binary keys and values, ordered atomic write batches, concurrent readers, serialized writers, and one process owning a database directory at a time. M2 flushes frozen MemTables to immutable L0 SSTables with a single background worker.
 
 ```mermaid
 flowchart LR
     W["Put / Delete / Write"] --> P["Validate and prepare under writer mutex"]
-    P --> L["Append to WAL and sync if requested"]
-    L --> M["Link prepared MemTable entries"]
-    M --> C["Publish committed sequence"]
-    G["Get"] --> R["Capture committed sequence"]
-    C --> R
-    R --> V["Read newest visible version"]
-    O["Open under LOCK"] --> A["Validate and replay 000001.log"]
-    A --> M
+    P --> L["Append batch to WAL"]
+    L --> C["Settle durable fence if sync is requested"]
+    C --> A["Publish active MemTable and sequence"]
+    A --> I["Rotate WAL and freeze MemTable at threshold"]
+    I --> S["Flush SSTables and publish their manifest edit"]
+    G["Get"] --> R["Capture sequence and source view"]
+    R --> A & I & S
+    O["Open under LOCK"] --> V["Validate root, guard and files, then replay required WALs"]
+    V --> A
 ```
 
-Writes reserve a sequence per mutation. The writer logs the whole batch before linking prepared entries and advances the committed sequence once. Each read captures one sequence. Open replays the single WAL into private state, and normal recovery can repair a structurally incomplete EOF tail. Both recovery modes reject complete corrupt records. A failed append or required sync disables writes until reopen, which can recover a complete record from the failed call. [Architecture](docs/architecture.md) · [Binary formats](docs/file_formats.md)
+Writes reserve one sequence per mutation and publish the entire batch at once. Synced acknowledgements follow WAL sync and durable settlement of CURRENT and CURRENT.guard. Open validates the selected manifest extent and WAL fences before repair. Normal recovery may discard an invalid native WAL suffix beyond the protected fence. Paranoid recovery rejects that suffix and verifies all referenced SSTable data. An uncertain write failure disables further writes on the handle. Recovery may retain a complete batch from the failed call. [Architecture](docs/architecture.md) · [Binary formats](docs/file_formats.md)
+
+Opening an exact M1 layout with a clean WAL performs a one-way upgrade. M2 preserves the WAL bytes and sequences during adoption. A suspicious legacy suffix is rejected without automatic repair. Keep a verified copy before upgrading a database you may need to open with M1. [Migration and offline repair](docs/m2-storage-spec.md#m1-adoption-and-operator-repair)
 
 ## Build and test
 
@@ -31,7 +34,9 @@ ctest --preset debug
 
 Other presets are `release`, `asan-ubsan`, and `tsan`. On Ubuntu, use Clang 18 and its sanitizer runtime for sanitizer presets, as configured in CI. CMake verifies pinned GoogleTest and Google Benchmark archives. The Release preset builds the Google Benchmark library. For offline builds, use trusted unpacked copies via `FETCHCONTENT_SOURCE_DIR_GOOGLETEST` and, for Release, `FETCHCONTENT_SOURCE_DIR_GOOGLEBENCHMARK`. [Build configuration](CMakeLists.txt)
 
-The ordinary build runs unit, integration, reference-model, and seeded differential tests. Process-crash testing uses a separate build with `LSMKV_ENABLE_CRASH_TESTS=ON`. Default builds and ordinary CI exclude it. [Reproduction commands](docs/m1-acceptance-report.md#m164--process-crash-runtime-verification)
+Use `build/debug/sst_dump --verify FILE` to verify a standalone SSTable and view its summary. [SSTable verification guide](docs/sst-dump.md)
+
+The ordinary build runs unit, integration, reference-model, and seeded differential tests, including the activated public API and historical M1 regressions. Set `LSMKV_ENABLE_CRASH_TESTS=ON` in a separate build to include the process and persistence-model suites. [Qualification commands](docs/m2-8-implementation.md#qualification-commands)
 
 ## Public API example
 
@@ -105,11 +110,11 @@ int main(int argc, char** argv) {
 
 ## Verification and limits
 
-- The acceptance matrix recorded **126 ordinary tests and 17 process-crash scenarios**, with **1,287 successful executions** across nine configurations and no reported sanitizer findings.
-- Four Release runs passed one million generated operations each against an independent model. Generated writes used `sync=false`. These are correctness workloads.
-- Process-crash tests verify recovery after terminating the database process. Physical power-loss durability remains unverified. A strong sync request returns an error if the required platform sync cannot be established.
-
-M1 keeps every version and tombstone in RAM, grows one WAL, and scans that WAL on reopen. Memory and disk space constrain usable database size. The `write_buffer_size` option does not trigger a flush in M1. M2 adds persistent SSTables, flush, and file-set metadata. Later milestones add compaction, snapshots, iterators, Bloom filters, caches, and performance work.
+- M2 requires a positive `write_buffer_size`, a `block_size` between 1 byte and 4 MiB, and a `block_restart_interval` between 1 and 65535. Block settings apply to new SSTables. Snapshots remain unsupported. Gets always verify accessed table blocks, and cache hints are advisory.
+- A custom Env must stay alive through DB destruction, support concurrent operations on separate handles and the namespace, and keep database paths anchored while the DB holds LOCK. Finish application calls before destroying the handle. Destruction joins the worker. Use `sync=true` for writes that require a durable acknowledgement.
+- Ordinary Open can validate SSTable data lazily. Paranoid Open, Open with numbered data-file cleanup, and `sst_dump --verify` perform full table verification.
+- Physical power-loss durability remains unverified. Coherent rollback of both root records and their dependencies requires external evidence. L0 disk growth is unbounded without compaction.
+- The M2.8 qualification report records source identities and distinguishes public M2 workloads from historical M1. [M2.8 implementation and qualification](docs/m2-8-implementation.md)
 
 ## Documentation
 

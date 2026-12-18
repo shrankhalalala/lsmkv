@@ -158,7 +158,7 @@ class Workload {
 
   void Run() try {
     const auto start = Clock::now();
-    auto status = DB::Open({}, directory_, &db_);
+    auto status = DBTestAccess::OpenM1({}, directory_, &db_);
     if (!status.ok()) Fail("initial open", "OK", status.ToString());
     for (index_ = 1; index_ <= settings_.limit; ++index_) {
       kind_ = "generate";
@@ -323,7 +323,7 @@ class Workload {
     Options options;
     options.create_if_missing = false;
     const auto started = Clock::now();
-    const auto status = DB::Open(options, directory_, &db_);
+    const auto status = DBTestAccess::OpenM1(options, directory_, &db_);
     reopen_seconds_ = Seconds(started);
     if (!status.ok()) Fail("reopen", "OK", status.ToString());
     CheckUniverse();

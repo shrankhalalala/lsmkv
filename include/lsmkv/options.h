@@ -10,11 +10,11 @@ namespace lsmkv {
 class Snapshot;
 
 struct Options {
-  // These tuning fields are reserved for later milestones. M1 keeps all
-  // versions in one MemTable and has no flush, SSTable, or block cache.
+  // M2 activates the write threshold, block target and restart interval.
   std::size_t write_buffer_size = 4U << 20;
   std::size_t block_size = 4096;
   int block_restart_interval = 16;
+  // Reserved for later milestones.
   int bloom_bits_per_key = 10;
   std::size_t block_cache_bytes = 8U << 20;
   int level0_compaction_trigger = 4;
@@ -26,7 +26,8 @@ struct Options {
 
   bool create_if_missing = true;
   bool error_if_exists = false;
-  // Reject even structurally incomplete EOF tails during replay.
+  // Verify all referenced table data and reject invalid native WAL suffixes.
+  // M1 adoption always rejects suspicious legacy tails.
   bool paranoid_checks = false;
   // Borrowed. Keep a custom Env live through DB destruction.
   Env* env = Env::Default();
@@ -38,8 +39,8 @@ struct WriteOptions {
 
 struct ReadOptions {
   const Snapshot* snapshot = nullptr;
-  bool verify_checksums = false;
-  bool fill_cache = true;  // Advisory. M1 has no block cache.
+  bool verify_checksums = false;  // M2 always verifies accessed blocks.
+  bool fill_cache = true;         // Advisory. M2 has no block cache.
 };
 
 }  // namespace lsmkv

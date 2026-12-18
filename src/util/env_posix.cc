@@ -10,7 +10,7 @@
 #include <system_error>
 #include <utility>
 
-#include "lsmkv/env.h"
+#include "util/env_internal.h"
 #include "util/posix_io.h"
 
 namespace lsmkv {
@@ -218,7 +218,11 @@ class PosixEnv final : public Env {
       return ::open(path.c_str(),
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     }));
-    if (fd.get() < 0) return posix::PathError("open readable file", errno);
+    if (fd.get() < 0) {
+      const int error = errno;
+      if (error == ELOOP) return Status::InvalidArgument("symbolic link");
+      return posix::PathError("open readable file", error);
+    }
     auto status = CheckRegular(fd.get());
     if (!status.ok()) return status;
     try {
@@ -265,12 +269,37 @@ class PosixEnv final : public Env {
 
   Status GetChildren(const std::string& path,
                      std::vector<std::string>& output) override {
+    return ListDirectory(path, false, output);
+  }
+
+  Status ListDirectory(const std::string& path, bool no_follow,
+                       std::vector<std::string>& output) {
     if (!ValidPath(path)) return Status::InvalidArgument();
+    DIR* stream = nullptr;
+    if (no_follow) {
+      int fd = RetryOnEintr([&] {
+        return ::open(path.c_str(),
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      });
+      if (fd < 0) {
+        const int error = errno;
+        if (error == ELOOP || error == ENOTDIR)
+          return Status::InvalidArgument(
+              "database path is not a physical directory");
+        return posix::PathError("open database directory", error);
+      }
+      stream = ::fdopendir(fd);
+      if (!stream) {
+        const int error = errno;
+        Fd owned(fd);
+        return posix::IOError("fdopendir", error);
+      }
+    } else {
+      stream = RetryOnEintr([&] { return ::opendir(path.c_str()); }, nullptr);
+      if (!stream) return posix::PathError("opendir", errno);
+    }
     const auto close_dir = [](DIR* dir) { ::closedir(dir); };
-    std::unique_ptr<DIR, decltype(close_dir)> dir(
-        RetryOnEintr([&] { return ::opendir(path.c_str()); }, nullptr),
-        close_dir);
-    if (!dir) return posix::PathError("opendir", errno);
+    std::unique_ptr<DIR, decltype(close_dir)> dir(stream, close_dir);
     std::vector<std::string> entries;
     try {
       for (;;) {
@@ -326,6 +355,12 @@ class PosixEnv final : public Env {
 Env* Env::Default() {
   static PosixEnv env;
   return &env;
+}
+
+Status ListRecoveryDirectory(Env& env, const std::string& path,
+                             std::vector<std::string>& names) {
+  if (&env != Env::Default()) return env.GetChildren(path, names);
+  return static_cast<PosixEnv&>(env).ListDirectory(path, true, names);
 }
 
 Status Env::NewSequentialFile(const std::string& path,

@@ -46,12 +46,14 @@ class MemTable {
   class PreparedBatch {
    public:
     PreparedBatch() = default;
-    PreparedBatch(PreparedBatch&&) noexcept = default;
-    PreparedBatch& operator=(PreparedBatch&&) noexcept = default;
+    ~PreparedBatch();
+    PreparedBatch(PreparedBatch&& other) noexcept;
+    PreparedBatch& operator=(PreparedBatch&& other) noexcept;
 
    private:
     friend class MemTable;
-    const MemTable* owner_ = nullptr;
+    void Release() noexcept;
+    MemTable* owner_ = nullptr;
     std::vector<SkipList<InternalKeyComparator>::Node*> nodes_;
   };
 
@@ -77,6 +79,21 @@ class MemTable {
                            LookupResult& result) const&;
   Status Get(Slice, SequenceNumber, LookupResult&) const&& = delete;
 
+  // Mutation and token lifetime are serialized by the caller. Once frozen,
+  // only reads and stable forward traversal are allowed.
+  [[nodiscard]] Status Freeze() noexcept;
+  class FrozenCursor {
+   public:
+    [[nodiscard]] Status Next(MemTableRecord& record);
+    bool Valid() const noexcept { return node_ != nullptr; }
+
+   private:
+    friend class MemTable;
+    const SkipList<InternalKeyComparator>::Node* node_ = nullptr;
+  };
+  // Cursor and entry slices borrow the frozen table.
+  [[nodiscard]] Status Traverse(FrozenCursor& cursor) const& noexcept;
+
   std::size_t MemoryUsage() const noexcept { return arena_.MemoryUsage(); }
 
  private:
@@ -85,6 +102,8 @@ class MemTable {
                      Slice value, Node*& output, FailPreparation fail,
                      void* context, std::size_t index);
 
+  bool frozen_ = false;
+  std::size_t prepared_ = 0;
   Arena arena_;
   SkipList<InternalKeyComparator> entries_;
 };

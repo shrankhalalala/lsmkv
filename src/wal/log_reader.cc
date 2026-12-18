@@ -66,15 +66,18 @@ Status LogReader::Next(LogRecord& output) {
 }
 
 Status LogReader::LoadBlock() {
+  const auto within = static_cast<std::size_t>(offset_ % kBlockSize);
   const auto wanted = static_cast<std::size_t>(
-      std::min<std::uint64_t>(kBlockSize, extent_ - offset_));
+      std::min<std::uint64_t>(kBlockSize - within, extent_ - offset_));
   std::size_t actual = 0;
-  auto status = file_.ReadAt(offset_, block_.data(), wanted, actual);
-  if (!status.ok()) return status;
-  if (actual != wanted)
-    return Status::IOError("WAL extent changed during read");
-  block_size_ = actual;
-  in_block_ = 0;
+  auto status = file_.ReadAt(offset_, block_.data() + within, wanted, actual);
+  if (!status.ok() || actual != wanted) {
+    source_error_ = true;
+    return status.ok() ? Status::IOError("WAL extent changed during read")
+                       : std::move(status);
+  }
+  block_size_ = within + actual;
+  in_block_ = within;
   return Status::OK();
 }
 
@@ -95,7 +98,18 @@ Status LogReader::Read(LogRecord& output) {
   if (end_ != ReadKind::kRecord) return End(end_, output);
   if (!opened_) {
     auto status = file_.Size(extent_);
-    if (!status.ok()) return status;
+    if (!status.ok()) {
+      source_error_ = true;
+      return status;
+    }
+    if (prefix_end_ != 0) {
+      if (extent_ < prefix_end_) {
+        source_error_ = true;
+        return Status::Corruption("short log prefix");
+      }
+      extent_ = prefix_end_;
+    }
+    if (offset_ > extent_) return Status::Corruption("invalid WAL range");
     opened_ = true;
   }
 
@@ -123,7 +137,7 @@ Status LogReader::Read(LogRecord& output) {
     const std::size_t capacity = block_remaining - kHeaderSize;
     if (available < kHeaderSize) {
       if (!PlausibleShortHeader(Slice(data, available), capacity,
-                                kMaxLogicalRecordSize - assembled.size(),
+                                logical_limit_ - assembled.size(),
                                 collecting)) {
         return Status::Corruption("impossible WAL header prefix");
       }
@@ -142,7 +156,7 @@ Status LogReader::Read(LogRecord& output) {
       return Status::Corruption("invalid WAL fragment length or transition");
     }
     const bool final = type == RecordType::kFull || type == RecordType::kLast;
-    const auto logical_room = kMaxLogicalRecordSize - assembled.size();
+    const auto logical_room = logical_limit_ - assembled.size();
     if (length > logical_room || (!final && length == logical_room)) {
       return Status::Corruption("WAL logical record exceeds limit");
     }
@@ -158,7 +172,7 @@ Status LogReader::Read(LogRecord& output) {
     const auto required = assembled.size() + length;
     if (required > assembled.capacity()) {
       assembled.reserve(std::max(
-          required, std::min(kMaxLogicalRecordSize, 2 * assembled.capacity())));
+          required, std::min(logical_limit_, 2 * assembled.capacity())));
     }
     assembled.append(payload.data(), payload.size());
     Advance(kHeaderSize + length);

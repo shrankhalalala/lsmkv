@@ -109,7 +109,9 @@ class FaultEnv final : public Env {
 
 class DBTest : public ::testing::Test {
  protected:
-  void Open() { ASSERT_TRUE(DB::Open(env.Config(), "/db", &db).ok()); }
+  void Open() {
+    ASSERT_TRUE(DBTestAccess::OpenM1(env.Config(), "/db", &db).ok());
+  }
 
   void Put(const char* key, const char* value) {
     ASSERT_TRUE(db->Put({}, Slice(key), Slice(value)).ok());
@@ -159,24 +161,24 @@ class DBTest : public ::testing::Test {
 TEST_F(DBTest, CreateFlagsAndOutputPreservation) {
   auto options = env.Config();
   options.create_if_missing = false;
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsNotFound());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsNotFound());
   ASSERT_TRUE(env.CreateDir("/db").ok());
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsNotFound());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsNotFound());
   std::vector<std::string> names;
   ASSERT_TRUE(env.GetChildren("/db", names).ok());
   EXPECT_TRUE(names.empty());
   options.create_if_missing = true;
   options.error_if_exists = true;
-  ASSERT_TRUE(DB::Open(options, "/db", &db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).ok());
   EXPECT_EQ(env.sync_paths, (std::vector<std::string>{"/db", "/db/.."}));
   DB* existing = db.get();
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsIOError());
   EXPECT_EQ(db.get(), existing);
   db.reset();
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsInvalidArgument());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsInvalidArgument());
   options.error_if_exists = false;
   options.create_if_missing = false;
-  ASSERT_TRUE(DB::Open(options, "/db", &db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).ok());
   EXPECT_EQ(DBTestAccess::Committed(*db), 0U);
 }
 
@@ -194,7 +196,7 @@ TEST_F(DBTest,
                     .ok());
     ASSERT_TRUE(file->Append(Slice("preserve")).ok());
     ASSERT_TRUE(file->Close().ok());
-    const auto status = DB::Open(isolated.Config(), "/db", &db);
+    const auto status = DBTestAccess::OpenM1(isolated.Config(), "/db", &db);
     if (std::string(name) == "CURRENT" ||
         std::string(name).find("MANIFEST") == 0) {
       EXPECT_TRUE(status.IsNotSupported());
@@ -216,7 +218,7 @@ TEST_F(DBTest,
 
 TEST_F(DBTest, EmptyDirectoryObservationCannotAuthorizeCompetingLockCreation) {
   env.competing_lock_creation = true;
-  EXPECT_TRUE(DB::Open(env.Config(), "/db", &db).IsCorruption());
+  EXPECT_TRUE(DBTestAccess::OpenM1(env.Config(), "/db", &db).IsCorruption());
   EXPECT_EQ(db, nullptr);
   std::vector<std::string> names;
   ASSERT_TRUE(env.GetChildren("/db", names).ok());
@@ -228,11 +230,12 @@ TEST_F(DBTest, EmptyDirectoryObservationCannotAuthorizeCompetingLockCreation) {
 TEST_F(DBTest, RejectsInvalidArgumentsAndUnsupportedReadOptions) {
   auto no_env = env.Config();
   no_env.env = nullptr;
-  EXPECT_TRUE(DB::Open(no_env, "/db", &db).IsInvalidArgument());
-  EXPECT_TRUE(DB::Open(env.Config(), "", &db).IsInvalidArgument());
+  EXPECT_TRUE(DBTestAccess::OpenM1(no_env, "/db", &db).IsInvalidArgument());
+  EXPECT_TRUE(DBTestAccess::OpenM1(env.Config(), "", &db).IsInvalidArgument());
+  EXPECT_TRUE(DBTestAccess::OpenM1(env.Config(), std::string("x\0y", 3), &db)
+                  .IsInvalidArgument());
   EXPECT_TRUE(
-      DB::Open(env.Config(), std::string("x\0y", 3), &db).IsInvalidArgument());
-  EXPECT_TRUE(DB::Open(env.Config(), "/db", nullptr).IsInvalidArgument());
+      DBTestAccess::OpenM1(env.Config(), "/db", nullptr).IsInvalidArgument());
   ASSERT_NO_FATAL_FAILURE(Open());
   EXPECT_TRUE(db->Write({}, nullptr).IsInvalidArgument());
   EXPECT_TRUE(db->Get({}, Slice("k"), nullptr).IsInvalidArgument());
@@ -356,7 +359,7 @@ TEST(DBPosixTest, DatabaseOwnershipConflictsAcrossIndependentProcesses) {
   ASSERT_FALSE(directory.path().empty());
   auto path = directory.path() + "/db";
   std::unique_ptr<DB> db;
-  const auto open = DB::Open({}, path, &db);
+  const auto open = DBTestAccess::OpenM1({}, path, &db);
   if (open.IsNotSupported()) {
     // The strict sync policy must reject creation when the filesystem cannot
     // support strong sync. Lower-level POSIX lock tests still run there.
@@ -382,7 +385,7 @@ TEST(DBPosixTest, DatabaseOwnershipConflictsAcrossIndependentProcesses) {
   probe(10);
   db.reset();
   probe(0);
-  ASSERT_TRUE(DB::Open({}, path, &db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1({}, path, &db).ok());
   std::string value;
   ASSERT_TRUE(db->Get({}, Slice("durable"), &value).ok());
   EXPECT_EQ(value, "value");
@@ -396,7 +399,8 @@ TEST_F(DBTest, InitializationFailuresPreserveNamesAndReleaseLocks) {
     SCOPED_TRACE(static_cast<int>(fault));
     FaultEnv isolated;
     isolated.fault = fault;
-    EXPECT_TRUE(DB::Open(isolated.Config(), "/db", &db).IsIOError());
+    EXPECT_TRUE(
+        DBTestAccess::OpenM1(isolated.Config(), "/db", &db).IsIOError());
     EXPECT_EQ(db, nullptr);
     isolated.fault = FaultEnv::Fault::kNone;
     std::vector<std::string> names;
@@ -408,7 +412,8 @@ TEST_F(DBTest, InitializationFailuresPreserveNamesAndReleaseLocks) {
         EXPECT_TRUE(names.empty());
       } else if (fault == FaultEnv::Fault::kOpenWal) {
         EXPECT_EQ(names, (std::vector<std::string>{"LOCK"}));
-        EXPECT_TRUE(DB::Open(isolated.Config(), "/db", &db).IsCorruption());
+        EXPECT_TRUE(
+            DBTestAccess::OpenM1(isolated.Config(), "/db", &db).IsCorruption());
         std::unique_ptr<FileLock> released;
         EXPECT_TRUE(isolated.LockFile("/db/LOCK", released, nullptr).ok());
         continue;
@@ -416,7 +421,7 @@ TEST_F(DBTest, InitializationFailuresPreserveNamesAndReleaseLocks) {
         EXPECT_EQ(names, (std::vector<std::string>{"000001.log", "LOCK"}));
       }
     }
-    ASSERT_TRUE(DB::Open(isolated.Config(), "/db", &db).ok());
+    ASSERT_TRUE(DBTestAccess::OpenM1(isolated.Config(), "/db", &db).ok());
     db.reset();
   }
 }
@@ -435,7 +440,7 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
   std::string actual;
   auto options = env.Config();
   options.paranoid_checks = true;
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsCorruption());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsCorruption());
   EXPECT_EQ(db, nullptr);
   ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
   EXPECT_EQ(actual, torn);
@@ -443,7 +448,7 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
   for (const auto fault :
        {FaultEnv::Fault::kRead, FaultEnv::Fault::kTruncate}) {
     env.fault = fault;
-    EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
+    EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsIOError());
     EXPECT_EQ(db, nullptr);
     ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
     EXPECT_EQ(actual, torn);
@@ -458,17 +463,17 @@ TEST_F(DBTest, ReadOnlyRecoveryFailurePreservesFileAndOutput) {
            ++*static_cast<std::size_t*>(context) == 2;
   };
   EXPECT_TRUE(
-      DBTestAccess::Open(options, "/db", &db, &hooks).IsResourceExhausted());
+      DBTestAccess::OpenM1(options, "/db", &db, &hooks).IsResourceExhausted());
   EXPECT_EQ(db, nullptr);
   ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
   EXPECT_EQ(actual, torn);
   env.fault = FaultEnv::Fault::kFileSync;
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsIOError());
   EXPECT_EQ(db, nullptr);
   ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
   EXPECT_EQ(actual, valid);
   env.fault = FaultEnv::Fault::kOpenWal;
-  EXPECT_TRUE(DB::Open(options, "/db", &db).IsIOError());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsIOError());
   ASSERT_NO_FATAL_FAILURE(ReadWal(actual));
   EXPECT_EQ(actual, valid);
   env.fault = FaultEnv::Fault::kNone;
@@ -501,7 +506,7 @@ TEST_F(DBTest, NormalRepairPreservesExactValidPrefix) {
 
   auto options = env.Config();
   options.paranoid_checks = true;
-  ASSERT_TRUE(DB::Open(options, "/db", &db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).ok());
   ExpectValue(Slice("key"), Slice("valid"));
   ExpectValue(Slice("next"), Slice("appended"));
   EXPECT_EQ(DBTestAccess::Committed(*db), 2U);
@@ -512,7 +517,7 @@ TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
     SCOPED_TRACE(mode);
     FaultEnv env;
     std::unique_ptr<DB> db;
-    ASSERT_TRUE(DB::Open(env.Config(), "/db", &db).ok());
+    ASSERT_TRUE(DBTestAccess::OpenM1(env.Config(), "/db", &db).ok());
     ASSERT_TRUE(db->Put({}, Slice("valid"), Slice("first")).ok());
     db.reset();
     std::unique_ptr<WritableFile> file;
@@ -544,7 +549,7 @@ TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
       ASSERT_TRUE(writer->Close().ok());
     }
     file.reset();
-    ASSERT_TRUE(DB::Open(env.Config(), "/other", &db).ok());
+    ASSERT_TRUE(DBTestAccess::OpenM1(env.Config(), "/other", &db).ok());
     const auto* old = db.get();
     std::string invalid_wal;
     ASSERT_TRUE(
@@ -552,7 +557,7 @@ TEST(DBRecoveryTest, RejectsCompleteCorruptionWithoutReturningPartialState) {
     for (const bool paranoid : {false, true}) {
       auto options = env.Config();
       options.paranoid_checks = paranoid;
-      EXPECT_TRUE(DB::Open(options, "/db", &db).IsCorruption());
+      EXPECT_TRUE(DBTestAccess::OpenM1(options, "/db", &db).IsCorruption());
       EXPECT_EQ(db.get(), old);
       std::string after;
       ASSERT_TRUE(
@@ -604,7 +609,7 @@ TEST(DBFailureTest, UncertainWritesPoisonAndMayReplayCompleteBatch) {
     SCOPED_TRACE(mode);
     FaultEnv env;
     std::unique_ptr<DB> db;
-    ASSERT_TRUE(DB::Open(env.Config(), "/db", &db).ok());
+    ASSERT_TRUE(DBTestAccess::OpenM1(env.Config(), "/db", &db).ok());
     ASSERT_TRUE(db->Put({}, Slice("old"), Slice("visible")).ok());
     env.file->fail_append_call = env.file->append_calls + (mode != 0 ? 1 : 0);
     env.file->prefix = mode == 1 ? 3U : (mode == 2 ? 256U : 0U);
@@ -622,7 +627,7 @@ TEST(DBFailureTest, UncertainWritesPoisonAndMayReplayCompleteBatch) {
     WriteBatch empty;
     EXPECT_TRUE(db->Write({}, &empty).IsIOError());
     db.reset();
-    ASSERT_TRUE(DB::Open(env.Config(), "/db", &db).ok());
+    ASSERT_TRUE(DBTestAccess::OpenM1(env.Config(), "/db", &db).ok());
     EXPECT_TRUE(db->Get({}, Slice("never"), &output).IsNotFound());
     const auto recovered = db->Get({}, Slice("new"), &output);
     if (mode >= 2) {

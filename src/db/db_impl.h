@@ -10,6 +10,10 @@
 
 namespace lsmkv {
 
+namespace m2 {
+class RecoveredDB;
+}
+
 struct DBHooks {
   enum class Stage {
     kBeforePrepare,
@@ -29,8 +33,7 @@ struct DBHooks {
 
 class DBImpl {
  public:
-  static Status OpenDB(const Options& options, const std::string& path,
-                       std::unique_ptr<DB>* db, const DBHooks* hooks = nullptr);
+  ~DBImpl() noexcept;
   Status Write(const WriteOptions& options, const WriteBatch& batch);
   Status GetAt(Slice key, SequenceNumber sequence, std::string& value) const;
   SequenceNumber Committed() const noexcept {
@@ -38,6 +41,7 @@ class DBImpl {
   }
 
  private:
+  friend class DB;
   friend struct DBTestAccess;
   Status Open(const Options& options, const std::string& path,
               const DBHooks* hooks);
@@ -52,6 +56,8 @@ class DBImpl {
   std::atomic<SequenceNumber> committed_{0};
   bool write_failed_ = false;  // Protected by writer_.
   DBHooks hooks_{};
+  // Public handles own M2. The legacy state above is used only by OpenM1.
+  std::unique_ptr<m2::RecoveredDB> m2_;
 };
 
 // Internal instrumentation. Public Open does not install hooks. Install or
@@ -60,8 +66,9 @@ class DBImpl {
 // own synchronization. Observers are synchronous and noexcept, and run
 // under the writer mutex. Callbacks must not re-enter the write path.
 struct DBTestAccess {
-  static Status Open(const Options& options, const std::string& path,
-                     std::unique_ptr<DB>* db, const DBHooks* hooks = nullptr);
+  static Status OpenM1(const Options& options, const std::string& path,
+                       std::unique_ptr<DB>* db, const DBHooks* hooks = nullptr);
+  static m2::RecoveredDB& LiveM2(const DB& db);
   static void SetHooks(DB& db, DBHooks hooks);
   static SequenceNumber Committed(const DB& db);
   static Status GetAt(const DB& db, Slice key, SequenceNumber seq,

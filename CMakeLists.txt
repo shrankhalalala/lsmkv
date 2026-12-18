@@ -22,8 +22,19 @@ endif()
 add_library(lsmkv STATIC
   src/db/db_impl.cc
   src/db/internal_key.cc
+  src/db/m2_db.cc
+  src/db/m2_wal.cc
   src/db/write_batch.cc
   src/memtable/memtable.cc
+  src/metadata/format.cc
+  src/metadata/publisher.cc
+  src/metadata/version.cc
+  src/table/block.cc
+  src/table/block_builder.cc
+  src/table/block_format.cc
+  src/table/table.cc
+  src/table/table_builder.cc
+  src/table/table_format.cc
   src/util/arena.cc
   src/util/coding.cc
   src/util/crc32c.cc
@@ -78,6 +89,15 @@ if(lsmkv_sanitizers)
 endif()
 
 target_link_libraries(lsmkv PRIVATE lsmkv_build_options Threads::Threads)
+
+add_executable(sst_dump tools/sst_dump.cc)
+target_include_directories(sst_dump PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(sst_dump PRIVATE lsmkv::lsmkv lsmkv_build_options)
+set_target_properties(sst_dump PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED YES
+  CXX_EXTENSIONS NO
+)
 
 if(BUILD_TESTING)
   set(BUILD_GMOCK OFF)

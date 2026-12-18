@@ -23,6 +23,7 @@
 
 #include "../fuzz/temp_directory.h"
 #include "../support/read_fixture.h"
+#include "crash_child.h"
 #include "crash_protocol.h"
 #include "db/db_impl.h"
 #include "lsmkv/db.h"
@@ -35,155 +36,8 @@ void PrintTo(const Scenario& scenario, std::ostream* out) {
 
 }  // namespace lsmkv::test::crash
 
-extern char** environ;
-
 namespace lsmkv::test::crash {
 namespace {
-
-using Clock = std::chrono::steady_clock;
-
-class Child {
- public:
-  explicit Child(const char* scenario) : scenario_(scenario) {}
-  ~Child() noexcept {
-    int ignored = 0;
-    if (pid_ > 0) {
-      if (const auto error = KillAndWait(ignored)) {
-        directory_.Preserve();
-        ReportCleanupFailure("reap worker (fixture retained)", error);
-      }
-    }
-    if (fd_ >= 0 && ::close(fd_) != 0) {
-      ReportCleanupFailure("close controller channel", errno);
-    }
-    if (const auto error = directory_.Cleanup()) {
-      ReportCleanupFailure("remove fixture", error.value());
-    }
-  }
-
-  const std::string& directory() const noexcept { return directory_.path(); }
-  Child(const Child&) = delete;
-  Child& operator=(const Child&) = delete;
-
-  void Start(std::string database, std::string checkpoint) {
-    std::string executable = LSMKV_CRASH_WORKER;
-    int pair[2] = {-1, -1};
-    Check(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 ? errno : 0,
-          "socketpair");
-    fd_ = pair[0];
-    const int peer = pair[1];
-    // The test runner supplies standard descriptors. Never overwrite an
-    // endpoint accidentally if launched with a standard descriptor closed.
-    int error = 0;
-    if (fd_ <= STDERR_FILENO || peer <= STDERR_FILENO) error = EBADF;
-    if (error == 0 &&
-        (::fcntl(fd_, F_SETFD, FD_CLOEXEC) == -1 ||
-         ::fcntl(peer, F_SETFD, FD_CLOEXEC) == -1 || !SuppressSigpipe(fd_))) {
-      error = errno;
-    }
-    posix_spawn_file_actions_t actions;
-    if (error == 0) {
-      error = ::posix_spawn_file_actions_init(&actions);
-      if (error == 0) {
-        error =
-            ::posix_spawn_file_actions_adddup2(&actions, peer, STDIN_FILENO);
-        if (error == 0) {
-          error = ::posix_spawn_file_actions_addclose(&actions, fd_);
-        }
-        if (error == 0) {
-          error = ::posix_spawn_file_actions_addclose(&actions, peer);
-        }
-        if (error == 0) {
-          std::array<char*, 4> args{executable.data(), database.data(),
-                                    checkpoint.data(), nullptr};
-          pid_t child = -1;
-          error = ::posix_spawn(&child, executable.c_str(), &actions, nullptr,
-                                args.data(), environ);
-          if (error == 0) pid_ = child;
-        }
-        ::posix_spawn_file_actions_destroy(&actions);
-      }
-    }
-    if (::close(peer) != 0 && error == 0) error = errno;
-    Check(error, "launch crash worker");
-  }
-
-  bool Submit(std::uint8_t id) {
-    return Send(fd_, MakeMessage(Event::kSubmit, id));
-  }
-
-  int Receive(Message& message) {
-    const auto until = Clock::now() + std::chrono::seconds(8);
-    std::size_t read = 0;
-    while (read < message.size()) {
-      const auto remaining =
-          std::chrono::duration_cast<std::chrono::milliseconds>(until -
-                                                                Clock::now())
-              .count();
-      if (remaining <= 0) return ETIMEDOUT;
-      struct pollfd socket{fd_, POLLIN, 0};
-      const auto ready = ::poll(&socket, 1, static_cast<int>(remaining));
-      if (ready == 0) return ETIMEDOUT;
-      if (ready < 0) {
-        if (errno == EINTR) continue;
-        return errno;
-      }
-      const auto bytes =
-          ::recv(fd_, message.data() + read, message.size() - read, 0);
-      if (bytes < 0 && errno == EINTR) continue;
-      if (bytes <= 0) return bytes == 0 ? EPIPE : errno;
-      read += static_cast<std::size_t>(bytes);
-    }
-    return 0;
-  }
-
-  int KillAndWait(int& status) noexcept {
-    if (pid_ <= 0) return ECHILD;
-    // pid_ is a directly spawned, unreaped child. We never signal a PID
-    // after waitpid has reaped it.
-    if (::kill(pid_, SIGKILL) != 0 && errno != ESRCH) return errno;
-    const auto until = Clock::now() + std::chrono::seconds(3);
-    do {
-      const auto result = ::waitpid(pid_, &status, WNOHANG);
-      if (result == pid_) {
-        pid_ = -1;
-        return 0;
-      }
-      if (result < 0 && errno != EINTR) {
-        const int error = errno;
-        if (error == ECHILD) pid_ = -1;
-        return error;
-      }
-      // This is a bounded reap poll, independent of checkpoint timing.
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (Clock::now() < until);
-    return ETIMEDOUT;
-  }
-
- private:
-  static void Check(int error, const char* operation) {
-    if (error != 0)
-      throw std::system_error(error, std::generic_category(), operation);
-  }
-
-  void ReportCleanupFailure(const char* action, int error) const noexcept {
-    try {
-      ADD_FAILURE() << scenario_ << ": " << action << " failed (error " << error
-                    << ") for " << directory_.path();
-    } catch (...) {
-      std::fprintf(stderr, "%s: %s failed (error %d) for %s\n", scenario_,
-                   action, error, directory_.path().c_str());
-      // GoogleTest can throw after recording a failure. If reporting
-      // failed before it recorded one, fail the controller process.
-      if (!::testing::Test::HasFailure()) std::abort();
-    }
-  }
-
-  TempDirectory directory_;
-  const char* scenario_;
-  int fd_ = -1;
-  pid_t pid_ = -1;
-};
 
 void ExpectEvent(Child& child, Event event, std::uint8_t id, SyncResult sync) {
   Message message{};
@@ -233,7 +87,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
   const auto plan = Plan(IsFragmented(scenario.point));
   SCOPED_TRACE(scenario.name);
   Child worker(scenario.name);
-  const auto database = worker.directory() + "/db";
+  const auto& database = worker.database();
   const auto log = database + "/000001.log";
   constexpr std::size_t kFixtureBound = 128U * 1024U;
   const auto read_wal = [&](std::string& out) {
@@ -241,7 +95,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
         ReadFixtureBytes(*Env::Default(), log, kFixtureBound, out);
     ASSERT_TRUE(status.ok()) << status.ToString();
   };
-  worker.Start(database, scenario.name);
+  worker.Start(LSMKV_CRASH_WORKER, scenario.name);
   ASSERT_NO_FATAL_FAILURE(
       ExpectEvent(worker, Event::kReady, 0, SyncResult::kSucceeded));
 
@@ -297,7 +151,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
   options.create_if_missing = false;
   options.paranoid_checks = true;
   std::unique_ptr<DB> recovered;
-  auto status = DB::Open(options, database, &recovered);
+  auto status = DBTestAccess::OpenM1(options, database, &recovered);
   std::string post_open;
   if (scenario.torn) {
     ASSERT_TRUE(status.IsCorruption()) << status.ToString();
@@ -306,7 +160,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
     ASSERT_NO_FATAL_FAILURE(read_wal(post_open));
     EXPECT_TRUE(post_open == crashed) << "Open changed existing WAL bytes";
     options.paranoid_checks = false;
-    status = DB::Open(options, database, &recovered);
+    status = DBTestAccess::OpenM1(options, database, &recovered);
     ASSERT_TRUE(status.ok()) << status.ToString();
     ASSERT_NO_FATAL_FAILURE(read_wal(post_open));
     EXPECT_TRUE(post_open == baseline) << "repair changed the validated prefix";
@@ -346,7 +200,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
   prior.Apply(next);
   recovered.reset();
   options.paranoid_checks = true;
-  ASSERT_TRUE(DB::Open(options, database, &recovered).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, database, &recovered).ok());
   ExpectState(*recovered, prior);
   std::cout << "scenario=" << scenario.name << " sync_acks=" << sync_acks
             << " async_acks=" << async_acks << " inflight="

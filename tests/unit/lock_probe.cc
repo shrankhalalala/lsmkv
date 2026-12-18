@@ -1,6 +1,7 @@
 #include <memory>
 #include <string_view>
 
+#include "db/db_impl.h"
 #include "lsmkv/db.h"
 #include "lsmkv/env.h"
 
@@ -9,7 +10,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<lsmkv::DB> db;
     lsmkv::Options options;
     options.create_if_missing = false;
-    const auto status = lsmkv::DB::Open(options, argv[2], &db);
+    const auto status = lsmkv::DBTestAccess::OpenM1(options, argv[2], &db);
     if (status.ok()) return 0;
     return status.IsIOError() ? 10 : 11;
   }

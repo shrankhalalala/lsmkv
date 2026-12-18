@@ -24,6 +24,12 @@ The target read path resolves the newest version visible at the read sequence. F
 
 M1 holds an exclusive database-directory lock and replays a single WAL before serving reads. Flush, MANIFEST, and snapshot support arrive in later phases. See the [design decisions](design.md) for recovery and durability contracts.
 
+## M2.0 storage architecture
+
+M2 adds L0 SSTables, one flush worker, pinned read views and a manifest with explicit WAL generations. Checksummed CURRENT selects an exact committed manifest prefix and records an exact synced active WAL batch endpoint. The separately synced `CURRENT.guard` detects rollback of CURRENT alone. Sync the data first, then publish CURRENT and settle its guard before a synced-write acknowledgement or WAL retirement. Recovery validates the selected extents and never derives authority from physical EOF, leftover temps or the largest numbered file. M1 adoption preserves a clean WAL and requires explicit offline repair of suspicious legacy bytes. M2.5 integrated private adoption, fenced WAL recovery and cross-source point reads with the M2.4 metadata publisher. M2.8 connects the complete lifecycle to the public DB surface. [M2 storage specification](m2-storage-spec.md) · [Independent reassessment](m2-architecture-review.md) · [M2.8 implementation](m2-8-implementation.md)
+
+The implementation described below remains the published M1 baseline.
+
 ## M1.2 building blocks
 
 The arena provides raw storage, stable addresses, and bulk reclamation for MemTable records and skip-list nodes. Placement new starts typed object lifetimes.
@@ -102,3 +108,13 @@ Open synchronizes the WAL and namespace on initialization. On existing databases
 `sync=true` requires successful WAL sync before a write returns OK. An append or required-sync error leaves the committed watermark unchanged and disables subsequent writes on that handle. Reads can continue at the last committed sequence. A complete record from a failed call may replay after reopen. A healthy empty batch consumes no sequence and performs no I/O.
 
 Repair is limited to a structurally incomplete EOF suffix and uses the end of the last fully validated logical batch. Paranoid mode rejects incomplete tails. Both modes reject complete corruption and ambiguous framing. A read-only rejection preserves WAL bytes. Failures after successful truncation can leave the repaired length in place while withholding the DB handle. [File formats](file_formats.md#m1-physical-wal)
+
+## M2.6 private write and flush lifecycle
+
+The private live entry point hands the recovered WAL append handle and guarded metadata publisher to a single-writer coordinator. A write reserves an exact sequence range and prepares the MemTable nodes, verifies the append boundary, and settles both root records when sync is requested. A reader captures the visible sequence and its source pins together. The worker rotates a full active table, builds SSTables from one frozen generation and publishes the new Version before retiring the covered WAL.
+
+Through M2.7, public `DB::Open` used M1 while the crash suites qualified private M2. [M2.6 implementation](m2-6-implementation.md) · [M2.7 assessment](m2-7-assessment.md)
+
+## M2.8 public entry point
+
+Public Open installs an owning handle only after M2 recovery and worker startup succeed. Public writes and reads use the same coordinator as the private lifecycle tests. The caller quiesces operations before destroying the DB or releasing a borrowed Env. Destruction joins the worker before releasing LOCK. Public Get captures one view, preserves its output on failure or absence and verifies accessed table blocks. [M2.8 implementation](m2-8-implementation.md)

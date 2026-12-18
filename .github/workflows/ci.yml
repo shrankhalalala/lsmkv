@@ -29,7 +29,7 @@ jobs:
   sanitizers:
     name: ${{ matrix.os }} / ${{ matrix.preset }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ (matrix.os == 'macos-15' && matrix.preset == 'tsan') && 40 || 15 }}
     strategy:
       fail-fast: false
       matrix:
