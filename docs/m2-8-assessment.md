@@ -4,6 +4,8 @@
 
 Public M2 meets the accepted storage contract and the M2.8 qualification gate. The reviewed source retains the historical M1 regressions and closes the final-source qualification obligation carried from M2.7. The assessment combines an audit of the ten retained configurations with fresh builds, public workloads and directed fault probes. Publication remains a separate owner action.
 
+The test-header and workflow changes for publication CI have a separate source record. The evidence below belongs to the accepted M2.8 source. [Publication CI remediation](m2-publication-remediation.md)
+
 ## Verified baseline and source identity
 
 The initial worktree on `milestone/m2` contained exactly the 24 M2.8 implementation paths listed in the handoff. HEAD was accepted M2.7 at `5ffff23c678f50605d0bf5ee02f121e73eefd79e`, with sole parent `8be1ca60f037719616ea11e15fa6cb91b4484fd4`. The index was empty. The established Git author is Shrankhala Singh <167643210+shrankhalalala@users.noreply.github.com>. The M0/M1 tags and stash were recorded before the review. [M2.7 closure](m2-7-assessment.md) · [M2.8 implementation](m2-8-implementation.md)

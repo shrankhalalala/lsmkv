@@ -1,5 +1,6 @@
 #include "db/m2_db.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>

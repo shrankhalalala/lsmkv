@@ -1139,3 +1139,7 @@ Public `DB::Open` now uses live M2 in the working tree. The public API exercises
 ### Independent assessment
 
 **ACCEPTED.** The assessment reconciled the final-source matrix, Release trials and SST scans on the M2.8 digest. Fresh builds added 517 CTest passes across five configurations, two public Release million-call trials and 52 standalone SST scans. The published-M1 fixture retained all 71,808 original WAL bytes. Directed public probes verified worker-start failure, recovery after that failure, and error propagation for lazy SST validation. Both M2.7 corrections passed in fresh validation. The M2.7 qualification exception is discharged for this source. The owner authorized the local checkpoint. Publication requires separate authorization. [Independent assessment and reproduction commands](m2-8-assessment.md)
+
+### Publication CI remediation
+
+PR #2 exposed an undeclared standard-library dependency in the M2 integration tests on Ubuntu and a 15-minute job-limit cancellation on macOS TSan. The corrective checkpoint adds the required `<algorithm>` include and allows 40 minutes for macOS TSan only. The accepted M2.8 runs remain attributed to their original digest. The corrected candidate has its own targeted validation and requires all eight fresh pull-request CI jobs before merge review. [Publication remediation and source attribution](m2-publication-remediation.md)
