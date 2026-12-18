@@ -26,7 +26,7 @@ M1 holds an exclusive database-directory lock and replays a single WAL before se
 
 ## M2.0 storage architecture
 
-M2 adds L0 SSTables, one flush worker, pinned read views and a manifest with explicit WAL generations. Checksummed CURRENT selects an exact committed manifest prefix and records an exact synced active WAL batch endpoint. The separately synced `CURRENT.guard` detects rollback of CURRENT alone. Sync the data first, then publish CURRENT and settle its guard before a synced-write acknowledgement or WAL retirement. Recovery validates the selected extents and never derives authority from physical EOF, leftover temps or the largest numbered file. M1 adoption preserves a clean WAL and requires explicit offline repair of suspicious legacy bytes. M2.5 integrates private adoption, fenced WAL recovery and cross-source point reads with the M2.4 metadata publisher. The public database continues to use the M1 path. [M2 storage specification](m2-storage-spec.md) · [Independent reassessment](m2-architecture-review.md) · [M2.5 implementation and tests](m2-5-implementation.md)
+M2 adds L0 SSTables, one flush worker, pinned read views and a manifest with explicit WAL generations. Checksummed CURRENT selects an exact committed manifest prefix and records an exact synced active WAL batch endpoint. The separately synced `CURRENT.guard` detects rollback of CURRENT alone. Sync the data first, then publish CURRENT and settle its guard before a synced-write acknowledgement or WAL retirement. Recovery validates the selected extents and never derives authority from physical EOF, leftover temps or the largest numbered file. M1 adoption preserves a clean WAL and requires explicit offline repair of suspicious legacy bytes. M2.5 integrated private adoption, fenced WAL recovery and cross-source point reads with the M2.4 metadata publisher. M2.8 connects the complete lifecycle to the public DB surface. [M2 storage specification](m2-storage-spec.md) · [Independent reassessment](m2-architecture-review.md) · [M2.8 implementation](m2-8-implementation.md)
 
 The implementation described below remains the published M1 baseline.
 
@@ -113,4 +113,8 @@ Repair is limited to a structurally incomplete EOF suffix and uses the end of th
 
 The private live entry point hands the recovered WAL append handle and guarded metadata publisher to a single-writer coordinator. A write reserves an exact sequence range and prepares the MemTable nodes, verifies the append boundary, and settles both root records when sync is requested. A reader captures the visible sequence and its source pins together. The worker rotates a full active table, builds SSTables from one frozen generation and publishes the new Version before retiring the covered WAL.
 
-Public `DB::Open` retains the M1 path. M2.7 qualifies the private lifecycle with integrated crash testing. Public activation requires M2.8 acceptance and separate authorization. [M2.6 implementation](m2-6-implementation.md)
+Through M2.7, public `DB::Open` used M1 while the crash suites qualified private M2. [M2.6 implementation](m2-6-implementation.md) · [M2.7 assessment](m2-7-assessment.md)
+
+## M2.8 public entry point
+
+Public Open installs an owning handle only after M2 recovery and worker startup succeed. Public writes and reads use the same coordinator as the private lifecycle tests. The caller quiesces operations before destroying the DB or releasing a borrowed Env. Destruction joins the worker before releasing LOCK. Public Get captures one view, preserves its output on failure or absence and verifies accessed table blocks. [M2.8 implementation](m2-8-implementation.md)

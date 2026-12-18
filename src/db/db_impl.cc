@@ -1,11 +1,13 @@
 #include "db/db_impl.h"
 
+#include <cassert>
 #include <new>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "db/m2_db.h"
 #include "db/write_batch_internal.h"
 #include "wal/log_recovery.h"
 
@@ -190,16 +192,28 @@ Status DBImpl::GetAt(Slice key, SequenceNumber sequence,
   return Status::OK();
 }
 
+DBImpl::~DBImpl() noexcept = default;
 DB::DB() : impl_(std::make_unique<DBImpl>()) {}
 DB::~DB() noexcept = default;
 
 Status DB::Open(const Options& options, const std::string& path,
-                std::unique_ptr<DB>* db) {
-  return DBImpl::OpenDB(options, path, db);
+                std::unique_ptr<DB>* db) try {
+  if (!db || !options.env || path.empty() ||
+      path.find('\0') != std::string::npos)
+    return Status::InvalidArgument();
+  std::unique_ptr<DB> candidate(new DB);
+  auto status = m2::RecoveredDB::OpenLive(options, path, candidate->impl_->m2_);
+  if (!status.ok()) return status;
+  *db = std::move(candidate);
+  return Status::OK();
+} catch (const std::bad_alloc&) {
+  return Status::ResourceExhausted();
+} catch (const std::length_error&) {
+  return Status::ResourceExhausted();
 }
 
-Status DBImpl::OpenDB(const Options& options, const std::string& path,
-                      std::unique_ptr<DB>* db, const DBHooks* hooks) try {
+Status DBTestAccess::OpenM1(const Options& options, const std::string& path,
+                            std::unique_ptr<DB>* db, const DBHooks* hooks) try {
   if (!db || !options.env || path.empty() ||
       path.find('\0') != std::string::npos) {
     return Status::InvalidArgument();
@@ -233,6 +247,7 @@ Status DB::Delete(const WriteOptions& options, const Slice& key) {
 
 Status DB::Write(const WriteOptions& options, WriteBatch* batch) try {
   if (!batch) return Status::InvalidArgument();
+  if (impl_->m2_) return impl_->m2_->Write(options, *batch);
   return impl_->Write(options, *batch);
 } catch (const std::bad_alloc&) {
   return Status::ResourceExhausted();
@@ -245,6 +260,7 @@ Status DB::Write(const WriteOptions& options, WriteBatch* batch) try {
 Status DB::Get(const ReadOptions& options, const Slice& key,
                std::string* value) try {
   if (!value || key.size() > kMaxUserKeySize) return Status::InvalidArgument();
+  if (impl_->m2_) return impl_->m2_->Get(options, key, *value);
   if (options.snapshot || options.verify_checksums)
     return Status::NotSupported();
   return impl_->GetAt(key, impl_->Committed(), *value);
@@ -254,19 +270,21 @@ Status DB::Get(const ReadOptions& options, const Slice& key,
   return Status::ResourceExhausted();
 }
 
-Status DBTestAccess::Open(const Options& options, const std::string& path,
-                          std::unique_ptr<DB>* db, const DBHooks* hooks) {
-  return DBImpl::OpenDB(options, path, db, hooks);
+m2::RecoveredDB& DBTestAccess::LiveM2(const DB& db) {
+  assert(db.impl_->m2_);
+  return *db.impl_->m2_;
 }
 
 void DBTestAccess::SetHooks(DB& db, DBHooks hooks) { db.impl_->hooks_ = hooks; }
 
 SequenceNumber DBTestAccess::Committed(const DB& db) {
+  if (db.impl_->m2_) return db.impl_->m2_->committed();
   return db.impl_->Committed();
 }
 
 Status DBTestAccess::GetAt(const DB& db, Slice key, SequenceNumber sequence,
                            std::string& value) {
+  if (db.impl_->m2_) return db.impl_->m2_->GetAt(key, sequence, value);
   return db.impl_->GetAt(key, sequence, value);
 }
 

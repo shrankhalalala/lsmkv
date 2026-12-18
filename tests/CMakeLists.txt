@@ -31,6 +31,7 @@ set_target_properties(lsmkv_unit_tests PROPERTIES
 
 add_executable(lsmkv_lock_probe unit/lock_probe.cc)
 target_link_libraries(lsmkv_lock_probe PRIVATE lsmkv::lsmkv lsmkv_build_options)
+target_include_directories(lsmkv_lock_probe PRIVATE "${PROJECT_SOURCE_DIR}/src")
 set_target_properties(lsmkv_lock_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 add_dependencies(lsmkv_unit_tests lsmkv_lock_probe sst_dump)
 target_compile_definitions(lsmkv_unit_tests PRIVATE
@@ -108,4 +109,7 @@ foreach(seed IN ITEMS 1103 84589)
   # Native TSan can spend over two minutes on the on-disk read and reopen
   # workload under contention. Keep the same operations and assertions.
   set_tests_properties(M2LifecycleDifferential_10k_${seed} PROPERTIES LABELS m2-lifecycle TIMEOUT 240)
+  add_test(NAME M2PublicDifferential_10k_${seed}
+    COMMAND lsmkv_m2_differential --public ${seed} 10000)
+  set_tests_properties(M2PublicDifferential_10k_${seed} PROPERTIES LABELS integration TIMEOUT 240)
 endforeach()

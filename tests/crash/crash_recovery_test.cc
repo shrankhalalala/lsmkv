@@ -151,7 +151,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
   options.create_if_missing = false;
   options.paranoid_checks = true;
   std::unique_ptr<DB> recovered;
-  auto status = DB::Open(options, database, &recovered);
+  auto status = DBTestAccess::OpenM1(options, database, &recovered);
   std::string post_open;
   if (scenario.torn) {
     ASSERT_TRUE(status.IsCorruption()) << status.ToString();
@@ -160,7 +160,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
     ASSERT_NO_FATAL_FAILURE(read_wal(post_open));
     EXPECT_TRUE(post_open == crashed) << "Open changed existing WAL bytes";
     options.paranoid_checks = false;
-    status = DB::Open(options, database, &recovered);
+    status = DBTestAccess::OpenM1(options, database, &recovered);
     ASSERT_TRUE(status.ok()) << status.ToString();
     ASSERT_NO_FATAL_FAILURE(read_wal(post_open));
     EXPECT_TRUE(post_open == baseline) << "repair changed the validated prefix";
@@ -200,7 +200,7 @@ TEST_P(ProcessCrashTest, RecoversAcknowledgedPrefixAndCanAppend) {
   prior.Apply(next);
   recovered.reset();
   options.paranoid_checks = true;
-  ASSERT_TRUE(DB::Open(options, database, &recovered).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, database, &recovered).ok());
   ExpectState(*recovered, prior);
   std::cout << "scenario=" << scenario.name << " sync_acks=" << sync_acks
             << " async_acks=" << async_acks << " inflight="

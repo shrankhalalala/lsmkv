@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../fuzz/reference_model.h"
+#include "db/db_impl.h"
 #include "db/m2_db.h"
 #include "lsmkv/db.h"
 
@@ -82,7 +83,7 @@ inline Status CheckLargeHistory(const m2::RecoveredDB& db) {
 
 inline Status Legacy(const std::string& path) {
   std::unique_ptr<DB> db;
-  auto status = DB::Open({}, path, &db);
+  auto status = DBTestAccess::OpenM1({}, path, &db);
   for (unsigned i = 1; status.ok() && i <= 3; ++i) {
     auto batch = Encode(Batch(i));
     status = db->Write({true}, &batch);

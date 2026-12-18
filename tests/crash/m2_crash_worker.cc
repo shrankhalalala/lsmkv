@@ -190,6 +190,17 @@ void Start(const std::string& path, const Command& command) {
   }
 
   Control control(command);
+  if (command.mode == "public") {
+    std::unique_ptr<DB> db;
+    Check(DB::Open({}, path, &db));
+    control.SendEvent(Event::kReady, 0);
+    for (unsigned i = 1; i <= 3; ++i) {
+      auto batch = m2fixture::Encode(m2fixture::Batch(i));
+      Check(db->Write({i != 2}, &batch));
+      control.SendEvent(Event::kAck, i);
+    }
+    control.Park();
+  }
   ObservedEnv env(*Env::Default(), [&](const Io& event, bool after) {
     return control.Observe(event, after);
   });

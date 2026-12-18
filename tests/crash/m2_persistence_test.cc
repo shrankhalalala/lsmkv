@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../support/read_fixture.h"
+#include "db/db_impl.h"
 #include "m2_fixture.h"
 #include "metadata/publisher.h"
 
@@ -520,7 +521,7 @@ TEST(M2PersistenceTest, LegacyRootAndGuardBindingCanSurviveIndependently) {
     Scenario s({IoKind::kRename, name, 1, true});
     {
       std::unique_ptr<DB> m1;
-      ASSERT_TRUE(DB::Open(Settings(s.disk.env()), kDir, &m1).ok());
+      ASSERT_TRUE(DBTestAccess::OpenM1(Settings(s.disk.env()), kDir, &m1).ok());
       for (unsigned i = 1; i <= 3; ++i) {
         auto batch = m2fixture::Encode(m2fixture::Batch(i));
         ASSERT_TRUE(m1->Write({true}, &batch).ok());

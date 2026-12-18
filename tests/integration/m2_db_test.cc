@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "db/db_impl.h"
 #include "db/write_batch_internal.h"
 #include "fuzz/temp_directory.h"
 #include "gtest/gtest.h"
@@ -258,7 +259,7 @@ TEST(M2AdoptionTest, PublicM1CompatibilityHistoryAndLockContention) {
   auto options = Settings(*Env::Default());
   const auto path = directory.path();
   std::unique_ptr<DB> legacy;
-  ASSERT_TRUE(DB::Open(options, path, &legacy).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, path, &legacy).ok());
   ASSERT_TRUE(legacy->Put({true}, Slice("k"), Slice("old")).ok());
   WriteBatch batch;
   batch.Put(Slice(kBinary), Slice("", 0));
@@ -285,7 +286,7 @@ TEST(M2AdoptionTest, PublicM1CompatibilityHistoryAndLockContention) {
     ExpectValue(*adopted, Slice("k"), 4, {{"k", "", true, 4}});
     ExpectValue(*adopted, Slice(kBinary), 4, {{kBinary, "", false, 2}});
     ExpectValue(*adopted, Slice("large"), 4, {{"large", large, false, 3}});
-    EXPECT_TRUE(DB::Open(options, path, &legacy).IsNotSupported());
+    EXPECT_TRUE(DBTestAccess::OpenM1(options, path, &legacy).IsNotSupported());
     adopted.reset();
   }
 }
@@ -294,11 +295,11 @@ TEST(M2AdoptionTest, M2FirstLockBlocksM1DuringUnrootedInspection) {
   auto env = NewMemEnv();
   auto options = Settings(*env);
   std::unique_ptr<DB> legacy;
-  ASSERT_TRUE(DB::Open(options, kDir, &legacy).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, kDir, &legacy).ok());
   legacy.reset();
   std::unique_ptr<FileLock> same_inode;
   ASSERT_TRUE(env->LockFile("/db/LOCK", same_inode).ok());
-  EXPECT_TRUE(DB::Open(options, kDir, &legacy).IsIOError());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, kDir, &legacy).IsIOError());
   EXPECT_FALSE(legacy);
   same_inode.reset();
   std::unique_ptr<RecoveredDB> adopted;
@@ -1024,7 +1025,8 @@ class RecoveryFaultEnv final : public Env {
         mode == WriteMode::kAppendExisting) {
       check_m1_lock = false;
       std::unique_ptr<DB> contender;
-      EXPECT_TRUE(DB::Open(Settings(base_), kDir, &contender).IsIOError());
+      EXPECT_TRUE(
+          DBTestAccess::OpenM1(Settings(base_), kDir, &contender).IsIOError());
       EXPECT_FALSE(contender);
     }
     std::unique_ptr<WritableFile> inner;
@@ -1076,7 +1078,7 @@ class RecoveryFaultEnv final : public Env {
 TEST(M2AdoptionTest, ActualM2FirstOpenerBlocksM1OnLegacyLock) {
   auto mem = NewMemEnv();
   std::unique_ptr<DB> public_db;
-  ASSERT_TRUE(DB::Open(Settings(*mem), kDir, &public_db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(Settings(*mem), kDir, &public_db).ok());
   public_db.reset();
   RecoveryFaultEnv env(*mem);
   env.check_m1_lock = true;
@@ -1098,7 +1100,7 @@ TEST(M2FaultTest, AdoptionFailuresRetainLegacyBytesAndReopen) {
       SCOPED_TRACE(::testing::Message() << step << '/' << after);
       auto mem = NewMemEnv();
       std::unique_ptr<DB> legacy;
-      ASSERT_TRUE(DB::Open(Settings(*mem), kDir, &legacy).ok());
+      ASSERT_TRUE(DBTestAccess::OpenM1(Settings(*mem), kDir, &legacy).ok());
       ASSERT_TRUE(legacy->Put({true}, Slice("old"), Slice("legacy")).ok());
       legacy.reset();
       const auto bytes = ReadFile(*mem, "/db/000001.log");
@@ -1301,17 +1303,17 @@ class StageGate {
   std::array<unsigned, static_cast<std::size_t>(Stage::kStopping) + 1> seen_{};
 };
 
-TEST(M2LifecycleTest, PublicM1AndExplicitPrivateAdoption) {
+TEST(M2LifecycleTest, HistoricalM1AndExplicitPrivateAdoption) {
   auto env = NewMemEnv();
   std::unique_ptr<DB> public_db;
   const auto options = Settings(*env);
-  ASSERT_TRUE(DB::Open(options, kDir, &public_db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, kDir, &public_db).ok());
   EXPECT_EQ(Contents(*env), (std::map<std::string, std::string>{
                                 {"000001.log", ""}, {"LOCK", ""}}));
   ASSERT_TRUE(public_db->Put({true}, Slice(kBinary), Slice("m1")).ok());
   public_db.reset();
   const auto original = Contents(*env);
-  ASSERT_TRUE(DB::Open(options, kDir, &public_db).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, kDir, &public_db).ok());
   EXPECT_EQ(Contents(*env), original);
   ASSERT_TRUE(public_db->Put({}, Slice(""), Slice("")).ok());
   public_db.reset();
@@ -1326,13 +1328,154 @@ TEST(M2LifecycleTest, PublicM1AndExplicitPrivateAdoption) {
   ASSERT_TRUE(live->Delete({true}, Slice(kBinary)).ok());
   ASSERT_TRUE(live->Close().ok());
   const auto adopted = Contents(*env);
-  EXPECT_TRUE(DB::Open(options, kDir, &public_db).IsNotSupported());
+  EXPECT_TRUE(DBTestAccess::OpenM1(options, kDir, &public_db).IsNotSupported());
   EXPECT_FALSE(public_db);
   EXPECT_EQ(Contents(*env), adopted);
   ASSERT_TRUE(RecoveredDB::OpenLive(options, kDir, live).ok());
   EXPECT_EQ(live->committed(), 3U);
   ExpectValue(*live, Slice(kBinary), 3, {{kBinary, "", true, 3}});
   ExpectValue(*live, Slice(""), 3, {{"", "", false, 2}});
+}
+
+TEST(DBPublicM2Test, FreshOpenValidatesOptionsAndPreservesOutputOnFailure) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  std::unique_ptr<DB> db;
+  std::vector<std::string> names;
+  options.create_if_missing = false;
+  EXPECT_TRUE(DB::Open(options, kDir, &db).IsNotFound());
+  EXPECT_TRUE(env->GetChildren(kDir, names).IsNotFound());
+  options.create_if_missing = true;
+  for (int invalid = 0; invalid < 5; ++invalid) {
+    auto bad = options;
+    if (invalid == 0) bad.write_buffer_size = 0;
+    if (invalid == 1) bad.block_size = 0;
+    if (invalid == 2) bad.block_size = (4U << 20) + 1;
+    if (invalid == 3) bad.block_restart_interval = 0;
+    if (invalid == 4) bad.block_restart_interval = 65536;
+    EXPECT_TRUE(DB::Open(bad, kDir, &db).IsInvalidArgument());
+    EXPECT_TRUE(env->GetChildren(kDir, names).IsNotFound());
+  }
+  EXPECT_TRUE(DB::Open(options, kDir, nullptr).IsInvalidArgument());
+  options.error_if_exists = true;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  EXPECT_TRUE(Exists(*env, "/db/CURRENT"));
+  EXPECT_TRUE(Exists(*env, "/db/CURRENT.guard"));
+  const auto original = db.get();
+  EXPECT_TRUE(DB::Open(options, kDir, &db).IsIOError());
+  EXPECT_EQ(db.get(), original);
+  EXPECT_TRUE(db->Write({}, nullptr).IsInvalidArgument());
+  EXPECT_TRUE(db->Get({}, Slice(), nullptr).IsInvalidArgument());
+  ReadOptions read;
+  read.snapshot = reinterpret_cast<const Snapshot*>(&options);
+  std::string value = "untouched";
+  EXPECT_TRUE(db->Get(read, Slice(), &value).IsNotSupported());
+  EXPECT_EQ(value, "untouched");
+  db.reset();
+  const auto files = Contents(*env);
+  EXPECT_TRUE(DB::Open(options, kDir, &db).IsInvalidArgument());
+  EXPECT_EQ(Contents(*env), files);
+  options.error_if_exists = false;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  EXPECT_EQ(DBTestAccess::Committed(*db), 0U);
+}
+
+TEST(DBPublicM2Test, AdoptsLegacyFlushesAndReopensThroughPublicApi) {
+  auto env = NewMemEnv();
+  auto options = Settings(*env);
+  options.write_buffer_size = 32U << 10;
+  options.block_size = 1024;
+  options.block_restart_interval = 2;
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, kDir, &db).ok());
+  ASSERT_TRUE(db->Put({true}, Slice(kBinary), Slice(kBinary)).ok());
+  db.reset();
+  const auto original = ReadFile(*env, "/db/000001.log");
+  options.create_if_missing = false;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  EXPECT_EQ(ReadFile(*env, "/db/000001.log"), original);
+  EXPECT_EQ(DBTestAccess::Committed(*db), 1U);
+
+  WriteBatch batch;
+  const std::string fill(70U << 10, 'f');
+  batch.Put(Slice("fill"), Slice(fill));
+  batch.Put(Slice(), Slice());
+  ASSERT_TRUE(db->Write({true}, &batch).ok());
+  auto& live = DBTestAccess::LiveM2(*db);
+  ASSERT_TRUE(live.WaitForFlush(3).ok());
+  const auto installed = live.authority();
+  ASSERT_EQ(installed.version->flushed, 3U);
+  ASSERT_EQ(installed.version->tables.size(), 1U);
+  EXPECT_FALSE(Exists(*env, "/db/000001.log"));
+  ReadOptions read;
+  read.verify_checksums = true;
+  read.fill_cache = false;
+  std::string value;
+  ASSERT_TRUE(db->Get(read, Slice(kBinary), &value).ok());
+  EXPECT_EQ(value, kBinary);
+  ASSERT_TRUE(db->Get(read, Slice(), &value).ok());
+  EXPECT_TRUE(value.empty());
+
+  ASSERT_TRUE(db->Delete({}, Slice(kBinary)).ok());
+  ASSERT_TRUE(db->Put({}, Slice("active"), Slice(kBinary)).ok());
+  EXPECT_EQ(live.authority().root, installed.root);
+  EXPECT_TRUE(db->Get(read, Slice(kBinary), &value).IsNotFound());
+  EXPECT_TRUE(value.empty());
+  ASSERT_TRUE(db->Get(read, Slice("active"), &value).ok());
+  EXPECT_EQ(value, kBinary);
+  ASSERT_TRUE(DBTestAccess::GetAt(*db, Slice(kBinary), 1, value).ok());
+  EXPECT_EQ(value, kBinary);
+  db.reset();
+
+  options.paranoid_checks = true;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  EXPECT_EQ(DBTestAccess::Committed(*db), 5U);
+  EXPECT_TRUE(db->Get(read, Slice(kBinary), &value).IsNotFound());
+  ASSERT_TRUE(db->Get(read, Slice("active"), &value).ok());
+  EXPECT_EQ(value, kBinary);
+  ASSERT_TRUE(db->Get(read, Slice(), &value).ok());
+  EXPECT_TRUE(value.empty());
+}
+
+TEST(DBPublicM2Test, SuspiciousLegacyTailFailsClosed) {
+  auto env = NewMemEnv();
+  const auto options = Settings(*env);
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DBTestAccess::OpenM1(options, kDir, &db).ok());
+  ASSERT_TRUE(db->Put({true}, Slice("key"), Slice("value")).ok());
+  db.reset();
+  auto bytes = ReadFile(*env, "/db/000001.log");
+  bytes.push_back('\x01');
+  PutFile(*env, "/db/000001.log", bytes);
+  const auto before = Contents(*env);
+  EXPECT_TRUE(DB::Open(options, kDir, &db).IsCorruption());
+  EXPECT_FALSE(db);
+  EXPECT_EQ(Contents(*env), before);
+}
+
+TEST(DBPublicM2Test, UncertainSyncFailureLatchesWritesUntilPublicReopen) {
+  auto mem = NewMemEnv();
+  RecoveryFaultEnv env(*mem);
+  auto options = Settings(env);
+  std::unique_ptr<DB> db;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  ASSERT_TRUE(db->Put({true}, Slice("key"), Slice("first")).ok());
+  env.fail_action = "sync /db/000001.log";
+  env.after = true;
+  EXPECT_TRUE(db->Put({true}, Slice("key"), Slice("uncertain")).IsIOError());
+  EXPECT_TRUE(db->Delete({}, Slice("key")).IsIOError());
+  std::string value;
+  ASSERT_TRUE(db->Get({}, Slice("key"), &value).ok());
+  EXPECT_EQ(value, "first");
+  EXPECT_EQ(DBTestAccess::Committed(*db), 1U);
+  db.reset();
+  EXPECT_EQ(env.live_handles, 0);
+  env.fail_action.clear();
+  options.create_if_missing = false;
+  ASSERT_TRUE(DB::Open(options, kDir, &db).ok());
+  ASSERT_TRUE(db->Get({}, Slice("key"), &value).ok());
+  EXPECT_EQ(value, "uncertain");
+  EXPECT_EQ(DBTestAccess::Committed(*db), 2U);
 }
 
 TEST(M2LifecycleTest, ExactFenceAndBarrierOrder) {
@@ -1561,7 +1704,7 @@ TEST(M2LifecycleTest, NativeRelativePathAnchorsWorkerAndAllPublication) {
   } restore{cwd};
   const auto wrong = right.path() + "/db";
   std::unique_ptr<DB> legacy;
-  ASSERT_TRUE(DB::Open({}, wrong, &legacy).ok());
+  ASSERT_TRUE(DBTestAccess::OpenM1({}, wrong, &legacy).ok());
   ASSERT_TRUE(legacy->Put({}, Slice("key"), Slice("untouched")).ok());
   legacy.reset();
   const auto before = Contents(env, wrong);

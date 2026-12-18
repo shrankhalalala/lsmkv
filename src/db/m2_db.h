@@ -37,8 +37,8 @@ struct LifecycleHooks {
   void* context = nullptr;
 };
 
-// Private integration, independent of public DB::Open through M2.7. Both
-// entry points share recovery; the live entry point starts the writer/worker.
+// Both entry points share recovery. The public DB uses OpenLive, which
+// starts the writer and flush worker.
 // The owner must quiesce callers before closing or destroying the handle.
 class RecoveredDB {
  public:

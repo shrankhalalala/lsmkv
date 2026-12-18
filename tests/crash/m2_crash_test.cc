@@ -12,6 +12,7 @@
 
 #include "../support/read_fixture.h"
 #include "crash_child.h"
+#include "db/db_impl.h"
 #include "m2_fixture.h"
 #include "metadata/publisher.h"
 
@@ -351,6 +352,32 @@ TEST(M2RecoveryProcessTest, RepeatedRepairThenRefresh) {
   Verify(writer, 6, false, true);
 }
 
+TEST(M2PublicProcessTest, ReopensAcknowledgedBatchesThroughPublicApi) {
+  Child child("public M2 writer");
+  EXPECT_EQ(Crash(child, {"public", "ack", "*", "stage", 1, 6}), 3U);
+  ASSERT_FALSE(HasFailure());
+  Options options;
+  options.create_if_missing = false;
+  options.paranoid_checks = true;
+  std::unique_ptr<DB> db;
+  const auto opened = DB::Open(options, child.database(), &db);
+  ASSERT_TRUE(opened.ok()) << opened.ToString();
+  const auto& live = DBTestAccess::LiveM2(*db);
+  const auto history = m2fixture::CheckHistory(live, 6);
+  EXPECT_TRUE(history.ok()) << history.ToString();
+  std::string value = "untouched";
+  EXPECT_TRUE(db->Get({}, Slice("key"), &value).IsNotFound());
+  EXPECT_EQ(value, "untouched");
+  ASSERT_TRUE(db->Get({}, Slice("later"), &value).ok());
+  EXPECT_EQ(value, std::string(70U << 10, 'z'));
+  ASSERT_TRUE(db->Put({true}, Slice("key"), Slice("new")).ok());
+  EXPECT_EQ(live.committed(), 7U);
+  db.reset();
+  ASSERT_TRUE(DB::Open(options, child.database(), &db).ok());
+  ASSERT_TRUE(db->Get({}, Slice("key"), &value).ok());
+  EXPECT_EQ(value, "new");
+}
+
 TEST(M2RecoveryProcessTest, ResumesSealedGenerationAndAppendsOnReplacement) {
   Child child("flush interrupted before manifest");
   const auto& dir = child.database();
@@ -401,7 +428,7 @@ TEST_P(M2AdoptionProcessTest, PreservesLegacyHistory) {
   Verify(child, 6, false, true);
   EXPECT_EQ(Bytes(dir + "/000001.log"), original);
   std::unique_ptr<DB> rejected;
-  EXPECT_TRUE(DB::Open({}, dir, &rejected).IsNotSupported());
+  EXPECT_TRUE(DBTestAccess::OpenM1({}, dir, &rejected).IsNotSupported());
   EXPECT_FALSE(rejected);
 }
 

@@ -1129,3 +1129,13 @@ Resumed from accepted M2.6 `8be1ca60f037719616ea11e15fa6cb91b4484fd4` and the ve
 ### Formal local closure
 
 **ACCEPTED FOR LOCAL MILESTONE CLOSURE.** The owner accepts the original matrix and differential results on their recorded digest and the 560 targeted passes on the corrected digest. The complete original matrix was not independently repeated on the corrected source. Full final-source qualification remains mandatory before M2 publication. Physical power-loss durability remains unverified, native x86-64 execution remains unavailable, and coherent rollback remains outside the independently detectable failure model. Public Open remains on M1. [Closure assessment and qualification exception](m2-7-assessment.md)
+
+## M2.8 · Public activation and final integrated qualification
+
+Public `DB::Open` now uses live M2 in the working tree. The public API exercises fresh creation, strict M1 adoption, guarded writes, L0 flush and reopen. The historical M1 opener remains available to its existing test suites through internal test access. The approved storage formats remain intact.
+
+**READY FOR INDEPENDENT ASSESSMENT.** M2.8 source digest `2e1e7839b640a7541f7a4164557f92ccb486f9eeedac06403e7a3203d5ecf65d` passed 4,570 tests across all ten requested configurations with zero reported failures, skips, compiler warnings or sanitizer findings. Six public M2, six private M2 and six historical M1 Release million-call runs passed. The M2 runs each completed 26 rotations, 26 flushes and five reopens. The driver and `sst_dump` verified all 312 emitted M2 tables. These results belong to M2.8. The two M2.7 digests retain their own earlier evidence. Independent assessment and publication authorization are pending. [Implementation and final-source qualification](m2-8-implementation.md)
+
+### Independent assessment
+
+**ACCEPTED.** The assessment reconciled the final-source matrix, Release trials and SST scans on the M2.8 digest. Fresh builds added 517 CTest passes across five configurations, two public Release million-call trials and 52 standalone SST scans. The published-M1 fixture retained all 71,808 original WAL bytes. Directed public probes verified worker-start failure, recovery after that failure, and error propagation for lazy SST validation. Both M2.7 corrections passed in fresh validation. The M2.7 qualification exception is discharged for this source. The owner authorized the local checkpoint. Publication requires separate authorization. [Independent assessment and reproduction commands](m2-8-assessment.md)

@@ -79,7 +79,7 @@ database_directory/
     000001.log
 ```
 
-The persistent regular `LOCK` file names the inode used for advisory ownership. There is no encoded lock payload. The sole WAL contains every batch since sequence one. A verified empty directory can initialize when creation is enabled. A pre-existing LOCK-only directory, a log without LOCK, and unexpected entries fail closed. `CURRENT` and names beginning with `MANIFEST-` identify an unsupported format. A failed creation can leave filesystem entries in place. A later open of the complete layout re-establishes namespace synchronization and validates the WAL before use. A failed reopen after successful tail truncation may leave the shorter WAL on disk. The next successful open validates and synchronizes its extent before accepting appends.
+The persistent regular `LOCK` file names the inode used for advisory ownership. There is no encoded lock payload. The sole WAL contains every batch since sequence one. In the historical M1 engine, a verified empty directory can initialize when creation is enabled. A pre-existing LOCK-only directory, a log without LOCK, and unexpected entries fail closed. `CURRENT` and names beginning with `MANIFEST-` identify formats unsupported by M1. A failed creation can leave filesystem entries in place. A later open of the complete layout re-establishes namespace synchronization and validates the WAL before use. A failed reopen after successful tail truncation may leave the shorter WAL on disk. The next successful open validates and synchronizes its extent before accepting appends. Public M2 can adopt this layout only after strict inspection and preserves the original WAL bytes during adoption. [Migration rules](m2-storage-spec.md#m1-adoption-and-operator-repair)
 
 ## M2 formats
 

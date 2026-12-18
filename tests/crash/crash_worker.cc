@@ -200,7 +200,7 @@ int Run(const char* path, Point point) {
   Options options;
   options.env = &env;
   std::unique_ptr<DB> db;
-  const auto open = DB::Open(options, path, &db);
+  const auto open = DBTestAccess::OpenM1(options, path, &db);
   if (!open.ok()) return Error(open, 0, control.ObservedSync());
   DBHooks hooks;
   hooks.context = &control;
